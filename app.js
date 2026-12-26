@@ -319,6 +319,7 @@ function applyPrefs() {
   document.querySelectorAll('[data-size]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.size === prefs.size));
   document.querySelectorAll('[data-feel]').forEach(b => b.setAttribute('aria-pressed', b.dataset.feel === prefs.feel));
   document.querySelectorAll('[data-pal]').forEach(b => b.tagName === 'BUTTON' && b.setAttribute('aria-pressed', b.dataset.pal === prefs.pal));
+  $('smaller').disabled = prefs.size <= SIZES[0]; $('bigger').disabled = prefs.size >= SIZES.at(-1);
   $('heard').style.visibility = prefs.showheard ? '' : 'hidden';
   for (const k of ['size', 'eye', 'lang', 'width']) $(k).value = prefs[k];
   for (const k of ['mirror', 'showheard', 'nopunct', 'nopause']) $(k).checked = prefs[k];
@@ -337,6 +338,18 @@ for (const k of ['size', 'eye', 'width', 'lang', 'mirror', 'showheard', 'nopunct
   if (view === 'prompter') applyPrefs();
   if (k === 'lang' && listening) { listener.lang = prefs.lang; listener.flush(); }
 });
+// A−／A+：念到一半也能按。只換大小，正在念的字留在箭頭旁邊，不重新捲
+const SIZES = [28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 92, 104, 120, 140];
+function resize(d) {
+  const v = d > 0 ? SIZES.find(x => x > prefs.size) : SIZES.findLast(x => x < prefs.size);
+  if (!v) return;
+  const keep = [vis, look, run, runV], live = listening;
+  setPref('size', v);
+  if (live) { [vis, look, run, runV] = keep; mark(true); place(pathAt(run)); kick(); }
+}
+$('smaller').onclick = () => resize(-1);
+$('bigger').onclick = () => resize(1);
+$('zoom').onmousedown = e => e.preventDefault();   // 不搶焦點，空白鍵仍然是開始／暫停
 const setPref = (k, v) => { handsOff = 0; prefs[k] = v; ls.set('prefs', prefs); applyPrefs(); };
 document.querySelectorAll('button[data-size]').forEach(b => b.onclick = () => setPref('size', +b.dataset.size));
 document.querySelectorAll('button[data-pal]').forEach(b => b.onclick = () => setPref('pal', b.dataset.pal));
@@ -351,7 +364,6 @@ let vis = 0, rate = 4.2, heardAt = 0, moveAt = 0, movePos = 0, topY = 0, vel = 0
 let lineStart = 0;   // 這次從哪個字開始念：還沒開口前不提早捲
 const EARLY = 1.2;   // 提早幾秒的份量換行
 const LEAD = 2.5;   // 辨識會慢半拍，最多先往前填幾個字
-const calm = matchMedia('(prefers-reduced-motion:reduce)');
 function measure() {
   rowTop = rows.map(r => r.offsetTop);
   spanTop = []; first = []; count = [];
@@ -360,6 +372,7 @@ function measure() {
     first[t] = same ? first[t - 1] : t; count[first[t]] = t - first[t] + 1;
     spanTop[t] = same ? spanTop[t - 1] : rowTop[i] + spans[t].offsetTop;
   } });
+  chart();
 }
 // 念到哪裡算「念完」：最後一句要念過一半。結尾只有「謝謝」兩個字時才不會提早結束
 function endPos() {
@@ -406,18 +419,49 @@ function ahead() {
   if (listening && vis > lineStart + 0.5 && performance.now() - heardAt < 1500) look = Math.max(look, Math.min(tokens.length - 1, vis + Math.min(7, Math.max(2.5, rate * EARLY))));
   return Math.max(look, vis);
 }
-const goal = () => {
-  const p = ahead(), i = lineAt(p), l = lines[i], t = Math.min(Math.max(Math.floor(p), l.a), l.b - 1);
-  return Math.max(0, (l.b > l.a ? spanTop[t] : rowTop[i]) - eyeY());
-};
+/* 像片尾字幕那樣連續往上流，不是一行一行跳。
+   path[t]：念到第 t 個字時該捲到哪裡（同一行念到一半，就捲了半行），前後幾個字平均過，長短行之間速度才不會忽快忽慢。
+   run：捲動目前走到第幾個字，用你的語速等速前進，只慢慢修正誤差。
+   slip：跳句、倒回時和新位置的距離，平滑收到 0。 */
+let path = [0], rowH = 60, run = 0, runV = 0, slip = 0, slipV = 0, pull = 4.5, rateS = 4.2;
+function chart() {
+  const n = tokens.length, y = new Float64Array(n + 1), R = 5;
+  rowH = parseFloat(getComputedStyle($('roll')).lineHeight) || 60;
+  for (let a = 0; a < n;) {
+    let b = a + 1; while (b < n && spanTop[b] === spanTop[a]) b++;
+    const next = b < n ? spanTop[b] : spanTop[a];
+    for (let t = a; t < b; t++) y[t] = spanTop[a] + (next - spanTop[a]) * (t - a) / (b - a);
+    a = b;
+  }
+  y[n] = n ? spanTop[n - 1] : 0;
+  path = Array.from(y, (_, t) => { let sum = 0; for (let k = -R; k <= R; k++) sum += y[Math.min(n, Math.max(0, t + k))]; return Math.max(0, sum / (2 * R + 1) - rowH / 2 - eyeY()); });
+}
+function pathAt(p) { const t = Math.min(path.length - 1, Math.max(0, p)), i = Math.floor(t); return path[i] + ((path[i + 1] ?? path[i]) - path[i]) * (t - i); }
+// 從畫面現在的地方，平滑接到目前這句
+function anchor(v = 0) { run = ahead(); runV = 0; slip = topY - pathAt(run); slipV = v; pull = Math.abs(slip) > rowH * 5 ? 7.5 : 4.5; }
+function glide(dt) {
+  const far = ahead(), quiet = listening ? performance.now() - heardAt : Infinity, talking = quiet < 900;
+  if (far < run - 5 && vis < run - 9 || far > run + 14) anchor(vel);                     // 倒回或跳到遠處
+  // 你停下來，畫面也停；停久一點就慢慢滑回，讓接下來要念的字在箭頭旁邊等你
+  const to = talking ? far : quiet > 1300 ? vis + 0.5 : Math.min(run, far);
+  rateS += (rate - rateS) * (1 - Math.exp(-dt / 1.2));
+  const want = Math.min(rateS * 1.7, Math.max(quiet > 1300 ? -4 : 0, (talking ? rateS : 0) + (to - run) * (talking ? 0.9 : 1.6)));
+  runV += (want - runV) * (1 - Math.exp(-dt / 0.35));
+  run = Math.min(tokens.length, Math.max(0, run + runV * dt));
+  const w = pull; slipV += (-w * w * slip - 2 * w * slipV) * dt; slip += slipV * dt;
+  if (Math.abs(slip) < 0.3 && Math.abs(slipV) < 3) slip = slipV = 0;
+  const y = Math.max(0, pathAt(run) + slip);
+  vel = (y - topY) / dt; place(y);
+  return !slip && Math.abs(want) < 0.05 && Math.abs(runV) < 0.05;                                           // true = 已經停穩
+}
 function place(y) {   // 整數部分用捲動、小數部分用位移，慢速移動才不會一格一格跳
   topY = y; const n = Math.round(y);
-  $('stage').scrollTop = n; $('roll').style.translate = calm.matches ? '' : `0 ${(n - y).toFixed(2)}px`;
+  $('stage').scrollTop = n; $('roll').style.translate = `0 ${(n - y).toFixed(2)}px`;
 }
 // 立刻到位（開啟、改字級、轉向時用）；平常換位置用 kick() 讓動畫自己追上
 function paint(force) {
   if (!lines.length) return;
-  if (force) { measure(); vis = tracker.pos; if (!listening) look = lineStart = vis; mark(true); progressInfo(); vel = 0; if (Date.now() >= handsOff) { place(goal()); peek(); } return; }
+  if (force) { measure(); vis = tracker.pos; if (!listening) look = lineStart = vis; mark(true); progressInfo(); vel = 0; if (Date.now() >= handsOff) { run = ahead(); runV = slip = slipV = 0; place(pathAt(run)); peek(); } return; }
   progressInfo(); kick();
 }
 function kick() { if (!raf) { lastT = 0; raf = requestAnimationFrame(frame); } }
@@ -426,7 +470,7 @@ function frame(now) {
   if (view !== 'prompter' || !lines.length) return;
   const dt = Math.min(0.05, lastT ? (now - lastT) / 1000 : 0.016); lastT = now;
   const pos = tracker.pos, end = tokens.length;
-  if (calm.matches || pos < vis - LEAD - 1) vis = pos;                                   // 倒回去重念：直接退回
+  if (pos < vis - LEAD - 1) vis = pos;                                   // 倒回去重念：直接退回
   else {
     const talking = listening && performance.now() - heardAt < 700 && pos > 0;
     const cap = pos >= endPos() ? end : Math.min(end, talking ? pos + LEAD : Math.max(pos, vis));
@@ -435,13 +479,8 @@ function frame(now) {
   }
   mark(false);
   let still = true;
-  if (Date.now() < handsOff) { topY = $('stage').scrollTop; vel = 0; still = !listening; $('roll').style.translate = ''; peek(); }
-  else {
-    const d = goal() - topY, w = 7;                                                      // 臨界阻尼彈簧：不過衝，中途改目標也不頓
-    if (calm.matches) place(goal());
-    else if (Math.abs(d) > 0.4 || Math.abs(vel) > 4) { vel += (w * w * d - 2 * w * vel) * dt; place(topY + vel * dt); still = false; }
-    else if (d) { vel = 0; place(goal()); }
-  }
+  if (Date.now() < handsOff) { topY = $('stage').scrollTop; anchor(); still = !listening; $('roll').style.translate = ''; peek(); }
+  else still = glide(dt);
   if (listening || !still || vis < pos) raf = requestAnimationFrame(frame);
 }
 function pace() {   // 從確認的位置估你的語速
@@ -454,7 +493,7 @@ function peek() {
   const r = rows[shownLine], y = r ? rowTop[shownLine] - $('stage').scrollTop : 0;
   $('back').hidden = !(Date.now() < handsOff && !listening && r && (y < 0 || y > $('stage').clientHeight * 0.8));
 }
-function recenter() { handsOff = 0; topY = $('stage').scrollTop; vel = 0; $('back').hidden = true; kick(); }
+function recenter() { handsOff = 0; topY = $('stage').scrollTop; vel = 0; anchor(); $('back').hidden = true; kick(); }
 $('back').onclick = recenter;
 $('stage').addEventListener('scroll', () => { if (Date.now() < handsOff && !listening) peek(); }, { passive: true });
 // 手動捲動時先放手：正在聽是 4 秒，沒在聽就一直放手
@@ -624,6 +663,7 @@ addEventListener('keydown', e => {
   if (k === ' ' && e.target.tagName !== 'BUTTON') listening ? pause() : play();
   else if (['ArrowDown', 'ArrowRight', 'PageDown'].includes(k)) step(1);
   else if (['ArrowUp', 'ArrowLeft', 'PageUp'].includes(k)) step(-1);
+  else if ((k === '+' || k === '=' || k === '-') && !e.ctrlKey && !e.metaKey) resize(k === '-' ? -1 : 1);
   else if (k === 'Escape') { if (!$('panel').hidden) $('opts').click(); else go('library'); }
   else return;
   e.preventDefault();

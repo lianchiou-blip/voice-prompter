@@ -8,7 +8,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
-<link rel="stylesheet" href="style.css?v=7" onerror="loadFailed()">
+<link rel="stylesheet" href="style.css?v=8" onerror="loadFailed()">
 <script>
 /* 手機網路不穩時，少載到一個檔案整頁就會沒反應：先自動重載一次，還是不行就明講 */
 function loadFailed() {
@@ -71,7 +71,7 @@ function loadFailed() {
   <div id="msg" role="status" hidden></div>
   <div id="dock">
     <div id="track"><i></i></div>
-    <div id="info"><span id="heard"></span><span id="left"></span></div>
+    <div id="info"><span id="heard"></span><span id="left"></span><span id="zoom" role="group" aria-label="字的大小"><button id="smaller" aria-label="字變小">A−</button><button id="bigger" aria-label="字變大">A+</button></span></div>
     <div id="bar">
       <button id="exit"><svg><use href="#i-back"/></svg>離開</button>
       <button id="redo"><svg><use href="#i-redo"/></svg>重念這段</button>
@@ -121,8 +121,8 @@ function loadFailed() {
 </dialog>
 <div id="toast" role="status" hidden></div>
 <script onerror="loadFailed()" src="pinyin-pro.js"></script>
-<script onerror="loadFailed()" src="engine.js?v=7"></script>
-<script onerror="loadFailed()" src="speech.js?v=7"></script>
-<script onerror="loadFailed()" src="app.js?v=7"></script>
+<script onerror="loadFailed()" src="engine.js?v=8"></script>
+<script onerror="loadFailed()" src="speech.js?v=8"></script>
+<script onerror="loadFailed()" src="app.js?v=8"></script>
 </body>
 </html>
