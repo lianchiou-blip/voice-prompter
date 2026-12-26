@@ -84,8 +84,33 @@
     return out;
   }
 
+  // 沒有標點的長句，依詞界切成大約 13 個字一段，優先斷在「但是、所以、如果」這類詞前面
+  const LONG = 24, FIT = 13;
+  const joint = /^(但是|可是|不過|然後|所以|因為|而且|如果|結果|後來|其實|因此|或者|並且|雖然|只要|當|而|那)$/, clingy = /^[的了嗎呢吧啊喔們地得著過]/;
+  const cutter = typeof Intl === 'object' && Intl.Segmenter ? new Intl.Segmenter('zh-Hant', { granularity: 'word' }) : null;
+  function chop(text, tokens, l) {
+    const n = l.b - l.a, wide = [0];
+    for (let i = 0; i < n; i++) { const c = tokens[l.a + i].ch; wide.push(wide[i] + (/^[a-z]/i.test(c) ? (c.length + 1) / 2 : 1)); }
+    if (wide[n] <= LONG) return [l];
+    const starts = new Map();
+    if (cutter) for (const w of cutter.segment(text.slice(l.s, l.e))) starts.set(l.s + w.index, w.segment);
+    const best = [0], from = [0];
+    for (let j = 1; j <= n; j++) {
+      best[j] = Infinity;
+      const t = tokens[l.a + j], w = j < n && (cutter ? starts.get(t.s) : t.ch);
+      if (j < n && (!w || clingy.test(w) || t.s === tokens[l.a + j - 1].s)) continue;
+      for (let i = 0; i < j; i++) {
+        const c = best[i] + (wide[j] - wide[i] - FIT) ** 2 + (wide[j] - wide[i] > 20 ? 1e4 : 0) - (joint.test(w) ? 14 : 0);
+        if (c < best[j]) { best[j] = c; from[j] = i; }
+      }
+    }
+    const out = [];
+    for (let j = n; j > 0; j = from[j]) { const i = from[j]; out.unshift({ ...l, a: l.a + i, b: l.a + j, s: i ? tokens[l.a + i].s : l.s, e: j < n ? tokens[l.a + j].s : l.e }); }
+    return out;
+  }
+
   // 切成提詞／字幕用的短句；p 是段落編號，a/b 是 token 範圍
-  function splitLines(text, tokens) {
+  function splitLines(text, tokens, whole) {
     const lines = [];
     let para = 0, start = 0, depth = 0;
     const cut = end => {
@@ -97,7 +122,8 @@
       if ('【（([「『《“'.includes(c)) depth++;
       if ('】）)]」』》”'.includes(c)) depth = Math.max(0, depth - 1);
       if (c === '\n') { cut(i); start = i + 1; para++; depth = 0; continue; }
-      const stop = '。！？!?；;…'.includes(c), comma = '，,：:'.includes(c) && !/\d/.test(text[i + 1] || '');
+      const dot = c === '.' && /^(\s|$)/.test(text.slice(i + 1, i + 2)) && /[a-z]{2}$/i.test(text.slice(Math.max(start, i - 2), i)) && !/\b(mr|mrs|ms|dr|vs|st|no|etc)$/i.test(text.slice(Math.max(start, i - 4), i));
+      const stop = dot || '。！？!?；;…'.includes(c), comma = '，,：:'.includes(c) && !/\d/.test(text[i + 1] || '');
       if (stop || (comma && !depth)) {
         let j = i + 1;
         while (j < text.length && '。！？!?；;…」』”）)'.includes(text[j])) { if ('」』”）)'.includes(text[j])) depth = Math.max(0, depth - 1); j++; }
@@ -118,7 +144,7 @@
       if (q && q.p === l.p && (l.b - l.a < 4 || q.b - q.a < 4) && l.b - q.a <= 16) { q.e = l.e; q.b = l.b; }
       else out.push(l);
     }
-    return out;
+    return whole ? out : out.flatMap(l => chop(text, tokens, l));
   }
 
   const TAIL = 20;
@@ -221,14 +247,53 @@
     return ops.reverse();
   }
 
+  // 找出「講稿沒有、多說的一整段話」：連續對不上講稿的字超過 7 個。回傳 [{a,b,after,before}]，a/b 是聽到的字的範圍
+  function asides(ops, heard, lines, again) {
+    const list = ops.filter(o => o.hi != null), si = new Map(), found = [];
+    for (const o of list) if (o.k !== 'ins') si.set(o.hi, o.si);
+    let c = null;
+    const close = () => { if (c && c.best >= 7) found.push(c); c = null; };
+    for (const o of list) {
+      if (o.k === 'ins') { c ||= { a: o.hi, b: o.hi, s: 0, best: 0 }; c.s++; if (c.s >= c.best) { c.best = c.s; c.b = o.hi + 1; } }
+      else if (c) { c.s += o.k === 'sub' ? 0.2 : -1.5; if (c.s < c.best - 6) close(); }
+    }
+    close();
+    const lineOf = i => i == null ? null : lines.findIndex(l => l.b > i), ends = i => i != null && lines.some(l => l.b === i + 1), out = [];
+    for (const g of found) {
+      let { a, b } = g;
+      // 閒聊和講稿開頭用到同一個字時，邊界可能差幾個字：挪到剛好是句尾的地方
+      if (a > 0 && !ends(si.get(a - 1))) {
+        let d = 0, hit = 0;
+        while (d < 8 && a - d > 0 && heard[a - d - 1].ch === heard[b - d - 1].ch) { d++; if (a - d === 0 || ends(si.get(a - d - 1))) { hit = -d; break; } }
+        for (d = 0; !hit && d < 8 && b + d < heard.length && heard[a + d].ch === heard[b + d].ch; ) { d++; if (ends(si.get(b + d - 1))) hit = d; }
+        a += hit; b += hit;
+      }
+      if (again && a <= 8) a = 0;
+      let p = a - 1, q = b;
+      while (p >= 0 && !si.has(p)) p--;
+      while (q < heard.length && !si.has(q)) q++;
+      const after = lineOf(si.get(p)), before = lineOf(si.get(q));
+      if (after != null && after === before) continue;   // 插在一句話中間：留在那一句裡，順序才對
+      out.push({ a, b, after, before });
+    }
+    return out;
+  }
+
   // runs：[{from,to,text,times}]，每次倒回去重念就是新的一輪。回傳每一句的所有版本與建議採用的版本
   function review(text, runs) {
     const script = tokenize(text), lines = splitLines(text, script);
-    const takes = lines.map(() => []);
+    const takes = lines.map(() => []), extras = [];
     runs.forEach((run, ri) => {
       const heard = tokenize(run.text, false);
       if (!heard.length) return;
-      const ops = align(script, heard, Math.max(0, run.from - 6), Math.min(script.length, Math.max(run.to, run.from) + 25));
+      const lo = Math.max(0, run.from - 6), hi = Math.min(script.length, Math.max(run.to, run.from) + 25), said = t => t.map(x => (x.sp ? ' ' : '') + x.ch).join('').trim();
+      let ops = align(script, heard, lo, hi);
+      const more = asides(ops, heard, lines, ri > 0);
+      if (more.length) {   // 先拿掉多說的話，剩下的重新比對
+        const left = heard.map((_, i) => i).filter(i => !more.some(x => i >= x.a && i < x.b));
+        ops = left.length ? align(script, left.map(i => heard[i]), lo, hi).map(o => o.hi == null ? o : { ...o, hi: left[o.hi] }) : [];
+        for (const x of more) extras.push({ run: ri, key: 'x' + run.times[x.a], text: said(heard.slice(x.a, x.b)), t0: run.times[x.a], t1: run.times[x.b - 1], after: x.after, before: x.before, at: x.before ?? (x.after != null ? x.after + 1 : Math.max(0, lines.findIndex(l => l.b > run.from))) });
+      }
       const byLine = new Map();
       let li = lines.findIndex(l => l.b > run.from);
       if (li < 0) li = lines.length - 1;
@@ -245,13 +310,15 @@
         takes[k].push({ run: ri, cover: ok / Math.max(1, l.b - l.a), t0: run.times[used[0].hi], t1: run.times[used[used.length - 1].hi], ...compose(text, script, l, list, heard) });
       }
     });
-    return lines.map((l, k) => {
+    const out = lines.map((l, k) => {
       const ts = takes[k];
       let pick = -1;
       ts.forEach((t, i) => { if (t.cover >= 0.5) pick = i; });
       if (pick < 0) ts.forEach((t, i) => { if (pick < 0 || t.cover >= ts[pick].cover) pick = i; });
       return { ...l, text: text.slice(l.s, l.e).trim(), silent: l.a === l.b, takes: ts, pick };
     });
+    out.extras = extras;
+    return out;
   }
 
   function compose(text, script, l, ops, heard) {

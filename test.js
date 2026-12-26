@@ -89,6 +89,20 @@ test('改稿後保留念過的位置與紀錄', () => {
   assert.equal(E.remap(T, '今晚吃什麼好呢，牛肉麵還是滷肉飯？'), null);
   assert.equal(E.remap(T, T).pos(33), 33);
 });
+const strip = s => s.replace(/【[^】]*】|（[^）]*）/g, '').replace(/[^\p{L}\p{N}]/gu, '');
+test('沒標點的長段落會依詞界切短，英文句點會斷句', () => {
+  const L = '今天想跟大家聊聊我自己這幾年開始拍影片之後最大的改變就是我不再害怕鏡頭因為我發現大家其實沒有那麼在意你講錯一兩個字所以如果你也想開始拍影片不要等到準備好再開始', k = E.tokenize(L), l = E.splitLines(L, k);
+  console.log('    ' + l.map(x => L.slice(x.s, x.e)).join(' | '));
+  assert(l.every(x => x.b - x.a <= 20 && x.b - x.a >= 5)); assert.equal(l.map(x => L.slice(x.s, x.e)).join(''), L);
+  l.forEach((x, i) => assert.equal(x.a, i ? l[i - 1].b : 0));
+  const en = 'My name is Mr. Lee and I teach. It costs 3.5 dollars today. Thank you for watching.'; assert.equal(E.splitLines(en, E.tokenize(en)).length, 3);
+});
+test('脫稿多說的話單獨列出，不混進講稿，也不會不見', () => {
+  const chat = '我們其實昨天才在討論這件事情然後大家都覺得很有道理', i = T.indexOf('第二個方法'), H = E.tokenize(strip(T.slice(0, i)) + chat + strip(T.slice(i)), false).map(t => t.ch).join('');
+  const r = E.review(T, [{ from: 0, to: tok.length, text: H, times: [...H].map((_, i) => i * 200) }]);
+  assert.equal(r.extras.length, 1); assert.equal(r.extras[0].text, chat); assert(T.slice(r[r.extras[0].at].s).startsWith('第二個方法'));
+  assert(r.every(x => x.silent || x.text.includes('%') || x.takes[x.pick].clean));
+});
 test('長稿速度', () => {
   const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);
   tr.seek(1500); let t = Date.now(); for (let i = 0; i < 50; i++) tr.feed(h.slice(0, 1500 + i));

@@ -8,7 +8,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
-<link rel="stylesheet" href="style.css?v=5" onerror="loadFailed()">
+<link rel="stylesheet" href="style.css?v=6" onerror="loadFailed()">
 <script>
 /* 手機網路不穩時，少載到一個檔案整頁就會沒反應：先自動重載一次，還是不行就明講 */
 function loadFailed() {
@@ -67,6 +67,7 @@ function loadFailed() {
   <div id="stage"><div id="roll"></div></div>
   <svg id="guide" viewBox="0 0 12 20" aria-hidden="true"><path d="M0 0l12 10L0 20z"/></svg>
   <div id="cue" aria-hidden="true" hidden><i></i><i></i><i></i></div>
+  <button id="back" hidden>回到目前這句</button>
   <div id="msg" role="status" hidden></div>
   <div id="dock">
     <div id="track"><i></i></div>
@@ -103,6 +104,7 @@ function loadFailed() {
     <h2>匯出字幕</h2>
     <label class="tick"><input id="nopunct" type="checkbox"> 去掉逗號和句號</label>
     <label class="tick"><input id="nopause" type="checkbox"> 按暫停時，攝影機也停了</label>
+    <label id="recbox" hidden>哪一次錄影的字幕 <select id="rec"></select></label>
     <label>字幕整體往後移 <input id="shift" type="number" step="0.1" inputmode="decimal"> 秒</label>
     <div class="tools"><button id="copy" class="go">複製文字</button><button id="copysrt">複製 SRT</button><button id="savesrt">下載 SRT</button></div>
     <p id="done" class="dim" role="status"></p>
@@ -119,8 +121,8 @@ function loadFailed() {
 </dialog>
 <div id="toast" role="status" hidden></div>
 <script onerror="loadFailed()" src="pinyin-pro.js"></script>
-<script onerror="loadFailed()" src="engine.js?v=5"></script>
-<script onerror="loadFailed()" src="speech.js?v=5"></script>
-<script onerror="loadFailed()" src="app.js?v=5"></script>
+<script onerror="loadFailed()" src="engine.js?v=6"></script>
+<script onerror="loadFailed()" src="speech.js?v=6"></script>
+<script onerror="loadFailed()" src="app.js?v=6"></script>
 </body>
 </html>

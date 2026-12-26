@@ -85,13 +85,40 @@ let view = '', cur = null;
 function go(v, s = cur) {
   if (view === 'prompter' && v !== 'prompter') leavePrompter();
   view = v; cur = s;
+  if (s?.session) modern(s.session);
   if (s?.session && s.session.src !== s.text) adapt(s);
+  trail(v);
   for (const id of ['library', 'editor', 'prompter', 'review']) $(id).hidden = id !== v;
   try { sessionStorage.setItem('tp:view', JSON.stringify({ v, id: s?.id, at: Date.now() })); } catch {}   // 每個分頁各記各的
   scrollTo(0, 0);
   ({ library: drawLibrary, editor: drawEditor, prompter: drawPrompter, review: drawReview })[v]();
 }
 document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
+// 手機的返回鍵：在講稿裡按返回是回到講稿庫，不是離開網站
+let ignorePop = false;
+const inside = () => { try { return !!history.state?.tp; } catch { return false; } };
+function trail(v) {
+  try {
+    if (v !== 'library') { if (!inside()) history.pushState({ tp: 1 }, ''); }
+    else if (inside()) { ignorePop = true; history.back(); }
+  } catch {}
+}
+addEventListener('popstate', () => {
+  if (ignorePop) { ignorePop = false; if (view !== 'library' && !inside()) history.pushState({ tp: 1 }, ''); return; }
+  if (inside()) { if (view === 'library') { if (cur && !cur.deleted) go('editor'); else trail('library'); } return; }
+  if (view === 'library') return;
+  if ($('export').open || !$('panel').hidden) { if ($('export').open) $('export').close(); else $('opts').click(); history.pushState({ tp: 1 }, ''); return; }
+  go('library');
+});
+// 舊紀錄的「第幾句」是用舊的斷句算的，長句改切短後要換算
+function modern(o) {
+  if (o.v === 2) return;
+  o.v = 2;
+  const k = E.tokenize(o.src), old = E.splitLines(o.src, k, true), now = E.splitLines(o.src, k);
+  if (old.length === now.length) return;
+  const move = (from, rest) => { const to = {}; for (const i in from || {}) { let first = true; now.forEach((l, j) => { if (old[i] && l.a >= old[i].a && l.b <= old[i].b && l.s >= old[i].s && l.e <= old[i].e) { to[j] = first ? from[i] : rest(from[i]); first = false; } }); } return to; };
+  o.edits = move(o.edits, () => ''); o.picks = move(o.picks, x => x);
+}
 // 講稿改過後，把念過的位置、紀錄、改字搬到新版
 function adapt(s) {
   const o = s.session, map = E.remap(o.src, s.text);
@@ -224,7 +251,7 @@ function wordStarts(str, off) {
 function drawPrompter() {
   if (!ses || cur.session !== ses || ses.src !== cur.text) {
     if (cur.session?.t0 && cur.session.src !== cur.text) { const s = cur, old = s.session; toast('講稿改了大半，會從頭開始記錄', '保留舊版', () => { const c = create((s.title || '未命名') + '（舊版）', old.src); c.session = old; save(c); }); }
-    if (cur.session?.src !== cur.text || !cur.session) cur.session = { src: cur.text, t0: 0, pos: 0, runs: [], pauses: [], edits: {}, picks: {} };
+    if (cur.session?.src !== cur.text || !cur.session) cur.session = { v: 2, src: cur.text, t0: 0, pos: 0, runs: [], pauses: [], edits: {}, picks: {} };
     ses = cur.session;
   }
   const text = cur.text;
@@ -290,12 +317,12 @@ function applyPrefs() {
 const eyeY = () => Math.round($('stage').clientHeight * prefs.eye / 100);
 for (const k of ['size', 'eye', 'width', 'lang', 'mirror', 'showheard', 'nopunct', 'nopause', 'shift']) $(k).addEventListener('input', () => {
   const n = $(k);
-  prefs[k] = n.type === 'checkbox' ? n.checked : k === 'lang' ? n.value : +n.value || 0;
+  handsOff = 0; prefs[k] = n.type === 'checkbox' ? n.checked : k === 'lang' ? n.value : +n.value || 0;
   ls.set('prefs', prefs);
   if (view === 'prompter') applyPrefs();
   if (k === 'lang' && listening) { listener.lang = prefs.lang; listener.flush(); }
 });
-const setPref = (k, v) => { prefs[k] = v; ls.set('prefs', prefs); applyPrefs(); };
+const setPref = (k, v) => { handsOff = 0; prefs[k] = v; ls.set('prefs', prefs); applyPrefs(); };
 document.querySelectorAll('button[data-size]').forEach(b => b.onclick = () => setPref('size', +b.dataset.size));
 document.querySelectorAll('button[data-pal]').forEach(b => b.onclick = () => setPref('pal', b.dataset.pal));
 document.querySelectorAll('button[data-feel]').forEach(b => b.onclick = () => { setPref('feel', b.dataset.feel); if (tracker) { const p = tracker.pos; tracker = new E.Tracker(tokens, prefs.feel); tracker.seek(p); } });
@@ -361,7 +388,7 @@ function place(y) {   // 整數部分用捲動、小數部分用位移，慢速�
 // 立刻到位（開啟、改字級、轉向時用）；平常換位置用 kick() 讓動畫自己追上
 function paint(force) {
   if (!lines.length) return;
-  if (force) { measure(); vis = tracker.pos; mark(true); progressInfo(); vel = 0; place(goal()); return; }
+  if (force) { measure(); vis = tracker.pos; mark(true); progressInfo(); vel = 0; if (Date.now() >= handsOff) { place(goal()); peek(); } return; }
   progressInfo(); kick();
 }
 function kick() { if (!raf) { lastT = 0; raf = requestAnimationFrame(frame); } }
@@ -379,7 +406,7 @@ function frame(now) {
   }
   mark(false);
   let still = true;
-  if (Date.now() < handsOff) { topY = $('stage').scrollTop; vel = 0; still = false; $('roll').style.translate = ''; }
+  if (Date.now() < handsOff) { topY = $('stage').scrollTop; vel = 0; still = !listening; $('roll').style.translate = ''; peek(); }
   else {
     const d = goal() - topY, w = 7;                                                      // 臨界阻尼彈簧：不過衝，中途改目標也不頓
     if (calm.matches) place(goal());
@@ -393,8 +420,16 @@ function pace() {   // 從確認的位置估你的語速
   if (d > 0 && d < 15 && s > 0.15 && s < 3) rate = Math.min(9, Math.max(2.5, rate * 0.8 + (d / s) * 0.2));
   moveAt = now; movePos = tracker.pos;
 }
-// 手動捲動時先放手 4 秒
-for (const ev of ['touchmove', 'wheel']) $('stage').addEventListener(ev, () => { handsOff = Date.now() + 4000; kick(); }, { passive: true });
+// 沒在聽的時候可以慢慢往下看，不會自己彈回來；看不到目前這句時才出現「回到目前這句」
+function peek() {
+  const r = rows[shownLine], y = r ? rowTop[shownLine] - $('stage').scrollTop : 0;
+  $('back').hidden = !(Date.now() < handsOff && !listening && r && (y < 0 || y > $('stage').clientHeight * 0.8));
+}
+function recenter() { handsOff = 0; topY = $('stage').scrollTop; vel = 0; $('back').hidden = true; kick(); }
+$('back').onclick = recenter;
+$('stage').addEventListener('scroll', () => { if (Date.now() < handsOff && !listening) peek(); }, { passive: true });
+// 手動捲動時先放手：正在聽是 4 秒，沒在聽就一直放手
+for (const ev of ['touchmove', 'wheel']) $('stage').addEventListener(ev, () => { handsOff = listening ? Date.now() + 4000 : Infinity; kick(); }, { passive: true });
 // KTV 式的起唱倒數；你先開口就立刻收起來
 let cueTimer = 0;
 function cue(on) {
@@ -426,8 +461,8 @@ function store() { clearTimeout(storeTimer); storeTimer = 0; if (ses && cur?.ses
 const storeSoon = () => { if (!storeTimer) storeTimer = setTimeout(store, 3000); };
 
 function onText(text) {
-  if (!listening) return;
-  const now = clock(), toks = E.tokenize(text, false);
+  if (!listening && !tailing) return;
+  const now = tailing ? Math.min(clock(), tailing.at) : clock(), toks = E.tokenize(text, false);
   const old = liveTimes.length, k = toks.length - old;
   for (let i = 1; i <= k; i++) { const from = Math.max(lastText, now - k * 260); liveTimes.push(from + (now - from) * i / k); }
   liveTimes.length = toks.length;
@@ -448,15 +483,17 @@ function onText(text) {
     tracker.seen = moved.length;
   }
   if (hit) { heardAt = performance.now(); cue(false); pace(); if (hit.back) vis = Math.min(vis, tracker.pos); paint(); storeSoon(); }
+  if (tailing) return;
   say(tracker.lost ? '還沒對上講稿。照稿念下一句就會接上，或直接點你要念的那句。' : '');
   clearTimeout(endTimer);
-  if (tracker.pos >= tokens.length - 2) endTimer = setTimeout(() => { if (listening) { pause(); $('toreview').classList.add('hot'); askExport(); } }, 1800);
+  if (tracker.pos >= tokens.length - 2) endTimer = setTimeout(() => { if (listening) pause(); }, 1800);
 }
 function onCommit() {
   if (!ses) return;
   runToks = runToks.concat(live.slice(liveCut)); live = []; liveCut = 0; liveTimes = [];
 }
 const ASK = '等待麥克風授權… 手機詢問時請按「允許」。';
+const OFFLINE = '網路斷了，正在重新連線。這段時間念的字聽不到，等這行字消失再接著念。';
 const WHY = {
   stuck: '語音辨識沒有回應。請再按一次「開始」；還是不行，請關掉這個分頁重新打開，或到「顯示」最下面複製診斷紀錄。',
   'not-allowed': self.claude?.use
@@ -476,10 +513,11 @@ addEventListener('error', e => note('js ' + e.message));
 $('diag').onclick = async () => { const t = [navigator.userAgent, `${innerWidth}x${innerHeight}`, ...diag].join('\n'); try { await navigator.clipboard.writeText(t); toast('已複製診斷紀錄，貼給我就能查'); } catch { $('diagtext').hidden = false; $('diagtext').value = t; $('diagtext').select(); } };
 const listener = new Listener({
   log: note,
-  text: onText, commit: onCommit,
+  text: onText, commit: onCommit, done: onTail,
   state(s, why) {
     if (s === 'live') { setMic('live'); awake(true); if (fresh) { fresh = false; cue(true); } if ($('msg').textContent === ASK) say(''); }
-    else if (s === 'retry') say(why === 'quiet' ? '我在聽，準備好就開始念。' : '網路不穩，正在重新連線…');
+    else if (s === 'steady') { if ($('msg').textContent === OFFLINE) say(''); }
+    else if (s === 'retry') say(why === 'quiet' ? '我在聽，準備好就開始念。' : OFFLINE);
     else if (listening) { pause(); if (why) say(WHY[why] || WHY.network); }
   },
 });
@@ -493,26 +531,43 @@ async function awake(on) { try { if (on && wake) return; if (on) wake = await na
 function play() {
   if (!Listener.ok) return say(WHY.none);
   say(''); $('panel').hidden = true; $('opts').setAttribute('aria-expanded', false); $('toreview').classList.remove('hot');
+  tailing && (tailing.ask = false); listener.settle();
   if (tracker.pos >= tokens.length - 1) jump(0);
+  // 念完後從頭再來，或隔了 20 分鐘以上才接著念：攝影機應該是新的一段影片，字幕時間要重新從 0 算
   if (!ses.t0) ses.t0 = Date.now();
+  else if ((ses.done && tracker.pos < 4) || clock() - (ses.pauses.at(-1)?.a ?? clock()) > 12e5) { (ses.recs ||= [0]).push(clock()); ses.done = false; }
   const p = ses.pauses[ses.pauses.length - 1];
   if (p && p.b == null) p.b = clock();
-  lastText = clock(); listening = true; handsOff = 0;
+  lastText = clock(); listening = true; recenter();
   fresh = true; setMic('wait'); say(ASK); note('press start'); listener.start(prefs.lang); paint();
 }
-function pause() {
+// 按下暫停後再收大約一秒，已經說出口、還在辨識的最後幾個字才不會漏掉
+let tailing = null;
+function pause(ask = true) {
   if (!listening) return;
   clearTimeout(endTimer);
-  listening = false; listener.stop();
+  tailing = { at: clock(), ask }; listening = false;
+  if (Date.now() < handsOff) handsOff = Infinity;
   ses.pauses.push({ a: clock(), b: null });
-  cue(false); setMic('idle'); awake(false); store();
+  cue(false); setMic('idle'); awake(false); listener.finish();
 }
+function onTail() {
+  const t = tailing; tailing = null;
+  if (!t || !ses) return;
+  const end = tracker.pos >= tokens.length - 2;
+  if (end) ses.done = true;
+  store();
+  if (t.then) return t.then();
+  if (end && t.ask && view === 'prompter' && !$('export').open) { $('toreview').classList.add('hot'); askExport(); }
+}
+function finishNow() { pause(false); if (tailing) { tailing.ask = false; tailing.then = null; } listener.settle(); }
 function jump(pos) {
-  if (listening) listener.flush(); else onCommit();
+  if (tailing) tailing.ask = false;
+  if (listening) listener.flush(); else { listener.settle(); onCommit(); }
   if (ses.t0) stash();
   tracker.seek(pos); ses.pos = vis = movePos = tracker.pos; moveAt = 0;
   openRun(tracker.pos);
-  handsOff = 0; $('heard').textContent = ''; say(''); clearTimeout(endTimer);
+  recenter(); $('heard').textContent = ''; say(''); clearTimeout(endTimer);
   paint();
 }
 const step = d => { let i = lines.findIndex(l => l.b > tracker.pos); if (i < 0) i = lines.length - 1; if (d < 0 && tracker.pos > lines[i].a + 1) d = 0; i += d; while (lines[i] && lines[i].a === lines[i].b) i += d || 1; if (lines[i]) jump(lines[i].a); };
@@ -523,14 +578,14 @@ function redo() {
   if (tracker.pos - a < 2 && a > 0) a = start(lines.findIndex(l => l.b >= a && l.b > l.a));   // 剛念完一段：重念的是剛剛那段
   jump(a);
 }
-function leavePrompter() { pause(); onCommit(); store(); ses.runs = ses.runs.filter(r => r.text); if (!ses.t0) cur.session = null; $('panel').hidden = true; $('toreview').classList.remove('hot'); }
+function leavePrompter() { finishNow(); onCommit(); $('back').hidden = true; store(); ses.runs = ses.runs.filter(r => r.text); if (!ses.t0) cur.session = null; $('panel').hidden = true; $('toreview').classList.remove('hot'); }
 $('mic').onclick = () => listening ? pause() : play();
 $('redo').onclick = redo;
 $('exit').onclick = () => go('library');
-$('toreview').onclick = () => { if (!ses.t0) return say('還沒有念過的內容。按「開始」念一段，再回來校對。'); go('review'); };
+$('toreview').onclick = () => { if (!ses.t0) return say('還沒有念過的內容。按「開始」念一段，再回來校對。'); if (listening) pause(false); if (tailing) tailing.then = () => go('review'); else go('review'); };
 $('opts').onclick = () => { const h = $('panel').hidden = !$('panel').hidden; $('opts').setAttribute('aria-expanded', !h); };
 $('restart').onclick = () => {
-  pause(); const old = cur.session, s = cur;
+  finishNow(); const old = cur.session, s = cur;
   cur.session = ses = null; $('panel').hidden = true; drawPrompter(); setMic('idle');
   if (old.t0) { save(s); toast('已清空這篇的紀錄，從頭開始', '復原', () => { s.session = old; ses = null; save(s); if (cur === s) go(view); }); }
 };
@@ -544,7 +599,7 @@ addEventListener('keydown', e => {
   else return;
   e.preventDefault();
 });
-document.addEventListener('visibilitychange', () => { if (document.hidden && view === 'prompter' && listening) { pause(); say('畫面離開過，已自動暫停。按「繼續」接著念。'); } });
+document.addEventListener('visibilitychange', () => { if (document.hidden && view === 'prompter' && listening) { finishNow(); say('畫面離開過，已自動暫停。按「繼續」接著念。'); } });
 addEventListener('pagehide', () => view === 'prompter' && store());
 
 /* ---------- 校對 ---------- */
@@ -554,13 +609,13 @@ let computed = '';
 function compute() {
   const key = cur.id + ses.t0 + ses.src + ses.runs.map(r => r.from + ':' + r.to + r.text).join('|');
   if (key !== computed) { result = E.review(ses.src, ses.runs.filter(r => r.text)); computed = key; }
-  ses.edits ||= {}; ses.picks ||= {}; }
+  ses.edits ||= {}; ses.picks ||= {}; ses.extra ||= {}; }
 /* 念完：問要不要輸出文字講稿 */
 let which = 'said';
 function askExport() {
   compute(); which = 'said'; $('edone').textContent = '';
-  const use = result.map((r, i) => i).filter(i => !result[i].silent), diff = use.filter(i => pickOf(i) && differs(i) && ses.edits[i] == null).length, miss = use.filter(i => !pickOf(i)).length;
-  $('esum').textContent = diff || miss ? `有 ${[diff && `${diff} 句跟講稿不一樣`, miss && `${miss} 句沒念到`].filter(Boolean).join('、')}。` : '每一句都跟講稿一樣。';
+  const use = result.map((r, i) => i).filter(i => !result[i].silent), diff = use.filter(i => pickOf(i) && differs(i) && ses.edits[i] == null).length, miss = use.filter(i => !pickOf(i)).length, more = result.extras.filter(kept).length;
+  $('esum').textContent = diff || miss || more ? `有 ${[diff && `${diff} 句跟講稿不一樣`, miss && `${miss} 句沒念到`, more && `${more} 段講稿外多說的話`].filter(Boolean).join('、')}。` : '每一句都跟講稿一樣。';
   $('eshare').hidden = !navigator.share || !!self.claude?.use;
   drawExport(); $('export').showModal();
 }
@@ -586,7 +641,7 @@ function drawReview() {
   if (!ses?.runs?.length) return go('library');
   compute();
   $('rtitle').textContent = cur.title || '未命名';
-  editing = -1;
+  editing = -1; rec = null;
   if (only === null) only = 'diff';
   applyPrefs(); drawLines();
 }
@@ -594,22 +649,42 @@ const pickOf = i => { const r = result[i], p = ses.picks[i]; return r.takes[p < 
 const plain = segs => segs.map(s => s.t).join('').trim();
 const final = i => ses.edits[i] ?? (pickOf(i) ? plain(pickOf(i).read) : '');
 const differs = i => !pickOf(i)?.clean;
+// 講稿外多說的話：前後句採用的是同一次念的就留著；後來重念蓋掉的（例如「等一下我講錯了」）預設不放
+const extraOf = x => ses.extra[x.key] || {};
+const kept = x => extraOf(x).on ?? [x.after, x.before].some(i => i != null && pickOf(i)?.run === x.run);
+const extraText = x => extraOf(x).text ?? x.text;
+// 依講稿順序，把每一句和多說的話排在一起
+function flow() {
+  const out = [], put = i => result.extras.filter(x => x.at === i).sort((a, b) => a.t0 - b.t0).forEach(x => out.push({ x }));
+  result.forEach((r, i) => { put(i); if (!r.silent) out.push({ i }); });
+  put(result.length);
+  return out;
+}
 function drawLines() {
   const use = result.map((r, i) => i).filter(i => !result[i].silent);
   const diff = use.filter(i => pickOf(i) && differs(i)).length, miss = use.filter(i => !pickOf(i)).length;
   const tabs = [['diff', diff, '不一樣'], ['miss', miss, '沒念到'], ['all', use.length, '全部句子']];
+  if (result.extras.length) tabs.splice(2, 0, ['more', result.extras.length, '多說的']); else if (only === 'more') only = 'diff';
   $('sum').replaceChildren(...tabs.map(([k, n, t]) => { const b = el('button', { onclick() { only = k; editing = -1; drawLines(); document.querySelector(`#sum [data-f=${k}]`).focus(); } }, el('b', { textContent: n }), t); b.dataset.f = k; b.setAttribute('aria-pressed', k === only); return b; }));
   const seg = (cls, list) => el('p', { className: cls }, ...list.map(s => s.k ? el('mark', { textContent: s.t }) : s.t));
   const change = f => () => { f(); save(cur); drawLines(); };
-  $('lines').replaceChildren(...use.filter(i => only === 'all' || (only === 'miss' ? !pickOf(i) : pickOf(i) && differs(i))).map(i => {
+  const extra = x => {
+    const set = o => ses.extra[x.key] = { ...extraOf(x), ...o }, on = kept(x);
+    if (editing === x.key) return editor(extraText(x), v => set({ text: v, on: true }));
+    return el('li', { className: on ? 'extra' : 'extra off' },
+      el('div', {}, el('p', { className: 'said', textContent: extraText(x) }), el('p', { className: 'orig', textContent: on ? '講稿外多說的，會放進字幕' : '講稿外多說的，不放進字幕' })),
+      el('div', { className: 'acts' }, el('button', { textContent: '改字', onclick() { editing = x.key; drawLines(); } }), el('button', { textContent: on ? '不要這段' : '放進字幕', onclick: change(() => set({ on: !on })) })));
+  };
+  const editor = (value, put) => {
+    const inp = el('input', { value, ariaLabel: '字幕文字' }), ok = change(() => { put(inp.value.trim()); editing = -1; });
+    inp.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) ok(); };
+    setTimeout(() => inp.focus());
+    return el('li', {}, inp, el('div', { className: 'acts' }, el('button', { className: 'go', textContent: '完成', onclick: ok })));
+  };
+  $('lines').replaceChildren(...flow().filter(({ i, x }) => only === 'all' || (x ? only === 'more' : only === 'miss' ? !pickOf(i) : only === 'diff' && pickOf(i) && differs(i))).map(({ i, x }) => {
+    if (x) return extra(x);
     const r = result[i], t = pickOf(i), edited = ses.edits[i] != null;
-    if (editing === i) {
-      const inp = el('input', { value: final(i), ariaLabel: '字幕文字' });
-      const ok = change(() => { ses.edits[i] = inp.value.trim(); editing = -1; });
-      inp.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) ok(); };
-      setTimeout(() => inp.focus());
-      return el('li', {}, inp, el('div', { className: 'acts' }, el('button', { className: 'go', textContent: '完成', onclick: ok })));
-    }
+    if (editing === i) return editor(final(i), v => ses.edits[i] = v);
     return el('li', {},
       el('div', {},
         edited ? el('p', { className: 'said', textContent: ses.edits[i] || '（這句不上字幕）' }) : t ? seg('said', t.read) : el('p', { className: 'said miss', textContent: '沒念到' }),
@@ -621,6 +696,7 @@ function drawLines() {
         r.takes.length > 1 ? el('button', { textContent: `第 ${r.takes.indexOf(t) + 1}／${r.takes.length} 次`, onclick: change(() => { ses.picks[i] = (r.takes.indexOf(t) + 1) % r.takes.length; delete ses.edits[i]; }) }) : null,
         el('button', { textContent: '重念', onclick() { ses.pos = r.a; delete ses.edits[i]; delete ses.picks[i]; goAt(r.a); } })));
   }));
+  drawRecs();
   if (!$('lines').children.length) $('lines').append(el('li', {}, el('p', { textContent: '這裡沒有句子要處理。' })));
 }
 function goAt(pos) {
@@ -629,16 +705,40 @@ function goAt(pos) {
 $('more').onclick = () => go('prompter');
 
 const tidy = t => prefs.nopunct ? t.replace(/[，。、；：,;]+(?!\d)/g, ' ').replace(/ +/g, ' ').trim() : t;
+/* 每次錄影是一段獨立的影片，字幕時間各自從 0 開始。rec 是選到的第幾次，-1 = 攝影機沒停、全部連在一起 */
+let rec = null;
+const recs = () => ses.recs || [0];
+const recAt = t => { const m = recs(); let k = 0; while (k + 1 < m.length && m[k + 1] <= t + 1) k++; return k; };
+const takeIn = (i, k) => { const p = pickOf(i), r = result[i]; return k < 0 || (p && recAt(p.t0) === k) ? p : r.takes.filter(t => recAt(t.t0) === k && t.cover >= 0.5).at(-1); };
+function drawRecs() {
+  const m = recs(), n = m.map((_, k) => result.filter((r, i) => !r.silent && takeIn(i, k)).length), use = m.map((_, k) => k).filter(k => n[k]);
+  $('recbox').hidden = use.length < 2;
+  if (rec === null || (rec >= 0 && !use.includes(rec))) rec = use.length < 2 ? (use[0] ?? 0) : use.reduce((a, k) => n[k] >= n[a] ? k : a, use[0]);
+  $('rec').replaceChildren(...use.map(k => el('option', { value: k, textContent: `第 ${k + 1} 次（${n[k]} 句）` })), el('option', { value: -1, textContent: '攝影機沒停，全部連在一起' }));
+  $('rec').value = rec;
+}
+$('rec').onchange = () => { rec = +$('rec').value; };
+// 多說的話可能很長，依字數切成一條條字幕，時間按比例分
+function slice(text, a, b) {
+  const k = E.tokenize(text), p = E.splitLines(text, k), n = Math.max(1, k.length);
+  return p.map(l => ({ text: tidy(text.slice(l.s, l.e)), a: a + (b - a) * l.a / n, b: a + (b - a) * l.b / n }));
+}
 function cues() {
-  const off = t => { let cut = 0; if (prefs.nopause) for (const p of ses.pauses) if (p.b != null && p.b <= t + 1) cut += p.b - p.a; return t - cut; };
-  const c = result.map((r, i) => ({ i, t: pickOf(i), text: tidy(final(i)) })).filter(x => x.t && x.text)
-    .map(x => ({ text: x.text, a: off(x.t.t0) - 550, b: off(x.t.t1) + 100 })).sort((x, y) => x.a - y.a);
+  const from = rec > 0 ? recs()[rec] : 0, upto = rec >= 0 ? recs()[rec + 1] ?? Infinity : Infinity;
+  const off = t => { t = Math.min(t, upto); let cut = from; if (prefs.nopause) for (const p of ses.pauses) if (p.b != null && p.a >= from && p.b <= t + 1) cut += p.b - p.a; return t - cut; };
+  const c = [];
+  for (const { i, x } of flow()) {
+    if (x) { if (kept(x) && extraText(x) && (rec < 0 || recAt(x.t0) === rec)) c.push(...slice(extraText(x), off(x.t0) - 550, off(x.t1) + 100)); continue; }
+    const t = takeIn(i, rec), text = t && tidy(t === pickOf(i) ? final(i) : plain(t.read));
+    if (text) c.push({ text, a: off(t.t0) - 550, b: off(t.t1) + 100 });
+  }
+  c.sort((x, y) => x.a - y.a);
   c.forEach((x, k) => { x.a += prefs.shift * 1000; x.b += prefs.shift * 1000; x.a = Math.max(0, x.a); if (k && x.a < c[k - 1].b) { c[k - 1].b = Math.max(c[k - 1].a + 200, x.a); x.a = Math.max(x.a, c[k - 1].b); } x.b = Math.max(x.b, x.a + 500); });
   return c;
 }
 const stamp = ms => { ms = Math.round(ms); const p = (n, w = 2) => String(n).padStart(w, '0'); return `${p(Math.floor(ms / 36e5))}:${p(Math.floor(ms / 6e4) % 60)}:${p(Math.floor(ms / 1e3) % 60)},${p(ms % 1e3, 3)}`; };
 const srt = () => cues().map((c, i) => `${i + 1}\n${stamp(c.a)} --> ${stamp(c.b)}\n${c.text}\n`).join('\n');
-const txt = () => result.map((r, i) => pickOf(i) || ses.edits[i] ? tidy(final(i)) : '').filter(Boolean).join('\n');
+const txt = () => flow().map(({ i, x }) => x ? (kept(x) ? tidy(extraText(x)) : '') : pickOf(i) || ses.edits[i] ? tidy(final(i)) : '').filter(Boolean).join('\n');
 async function copy(t) {
   try { await navigator.clipboard.writeText(t); $('done').textContent = '已複製，可以貼到剪輯軟體。'; }
   catch { const a = el('textarea', { value: t }); $('done').replaceChildren('自動複製沒成功，請長按下面的文字複製：', a); a.style.width = '100%'; a.select(); }

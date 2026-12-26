@@ -11,21 +11,44 @@
     }
     return parts.join(' ');
   }
-  const GRANT = 20000, QUIET = 20000, CLOSE = 1500;   // 等授權、等回應、等前一個關閉的上限（毫秒）
+  const GRANT = 20000, QUIET = 20000, CLOSE = 1500, TAIL = 1200, RETRY = 60000;   // 等授權、等回應、等前一個關閉、等最後幾個字、斷線重試的上限（毫秒）
   class Listener {
     // on.text(全文) 一直更新；on.commit() 這一輪定稿；on.state(狀態, 原因)；on.log(文字) 診斷
-    constructor(on) { this.on = on; this.want = false; this.rec = null; this.closing = null; this.fails = 0; this.silent = 0; this.pending = null; }
+    constructor(on) { this.on = on; this.want = false; this.rec = null; this.closing = null; this.fails = 0; this.silent = 0; this.pending = null; this.tail = null; this.badAt = 0;
+      root.addEventListener?.('online', () => { if (this.want && !this.rec && !this.closing) this.later(0); });   // 網路一回來就馬上重連
+    }
     static get ok() { return !!SR; }
-    start(lang) { this.lang = lang; this.want = true; this.fails = this.silent = 0; this.why = null; if (!this.rec && !this.closing) this.open(); }
+    start(lang) { this.lang = lang; this.want = true; this.settle(); this.fails = this.silent = this.badAt = 0; this.why = null; if (!this.rec && !this.closing) this.open(); }
     stop() { this.want = false; clearTimeout(this.timer); this.close(); this.on.state('idle'); }
+    // 溫和地停：辨識會慢半拍，最多再等 1.2 秒把已經說出口的最後幾個字收完，再呼叫 on.done()
+    finish() {
+      const r = this.rec;
+      this.want = false; clearTimeout(this.timer); clearTimeout(this.dog); clearTimeout(this.calm);
+      if (!r) { this.close(); return this.on.done(); }
+      this.emit(); this.rec = null; this.closing = this.tail = r;
+      r.onerror = r.onstart = r.onspeechstart = null; r.onend = () => this.settle(true);
+      this.closer = setTimeout(() => this.settle(), TAIL);
+      try { r.stop(); } catch { this.settle(); }
+    }
+    // 不等了，現在就定稿
+    settle(ended) {
+      const r = this.tail;
+      if (!r) return;
+      this.tail = null; clearTimeout(this.closer); r.onresult = null; this.emit(); this.on.commit();
+      if (ended) { r.onend = null; this.closing = null; if (this.want) this.later(60); } else this.drop(r);
+      this.on.done();
+    }
     // 丟掉還在路上的辨識結果，馬上重聽
     flush() { this.close(); if (this.want) this.later(60); }
     // 一定要等前一個辨識器真的結束才能開下一個，不然 iPhone 會整個沒反應
     close() {
       const r = this.rec;
-      clearTimeout(this.dog); this.emit(); this.rec = null; this.on.commit();
+      this.settle(); clearTimeout(this.dog); clearTimeout(this.calm); this.emit(); this.rec = null; this.on.commit();
       if (!r) return;
       r.onresult = r.onerror = r.onstart = r.onspeechstart = null;
+      this.drop(r);
+    }
+    drop(r) {
       const done = () => { if (this.closing !== r) return; clearTimeout(this.closer); this.closing = null; r.onend = null; if (this.want) this.later(60); };
       this.closing = r; r.onend = done;
       this.closer = setTimeout(() => { this.on.log('close timeout'); done(); }, CLOSE);
@@ -45,10 +68,10 @@
         this.silent++; this.on.state('retry', 'quiet'); this.close();
       });
       r.lang = this.lang; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
-      r.onstart = () => { this.on.log('start'); this.on.state('live'); quiet(); };
+      r.onstart = () => { this.on.log('start'); this.on.state('live'); quiet(); this.calm = setTimeout(() => this.rec === r && this.on.state('steady'), 1500); };
       r.onspeechstart = () => { this.on.log('speech'); quiet(); };
       r.onresult = e => {
-        this.fails = this.silent = 0; quiet();
+        this.fails = this.silent = this.badAt = 0; if (this.rec === r) quiet();
         const t = join(e.results);
         // iOS 停頓後會把文字清空重來：先把前一段定稿
         if (prev.length > 6 && t.length < prev.length * 0.5) { this.emit(); this.on.commit(); }
@@ -58,16 +81,19 @@
       r.onerror = e => {
         this.on.log('error ' + e.error);
         if (['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'].includes(e.error)) { this.want = false; this.why = e.error; }
-        else if (e.error === 'network') { this.fails++; this.on.state('retry', 'network'); }
+        else if (e.error === 'network') { r.offline = true; this.on.state('retry', 'network'); }
       };
       r.onend = () => {
         if (this.rec !== r) return;
         this.on.log('end');
-        clearTimeout(this.dog); this.emit(); r.onresult = r.onerror = r.onend = r.onstart = null; this.rec = null; this.on.commit();
+        clearTimeout(this.dog); clearTimeout(this.calm); this.emit(); r.onresult = r.onerror = r.onend = r.onstart = null; this.rec = null; this.on.commit();
         if (!this.want) { this.on.state('idle', this.why); this.why = null; return; }
-        if (Date.now() - began < 800) this.fails++;
-        if (this.fails > 6) return this.fail('network');
-        this.later(this.fails ? 400 * this.fails : 60);
+        // 斷線：持續重試一分鐘；不是斷線卻一直馬上結束，六次就放棄
+        const short = Date.now() - began < 800;
+        if (r.offline || short) this.fails++; else this.fails = this.badAt = 0;
+        if (r.offline) this.badAt ||= Date.now();
+        if (this.badAt ? Date.now() - this.badAt > RETRY : this.fails > 6) return this.fail('network');
+        this.later(this.fails ? Math.min(4000, 400 * this.fails) : 60);
       };
       this.watch(GRANT, () => { this.on.log('no start'); this.fail('stuck'); });
       this.on.log('open');
