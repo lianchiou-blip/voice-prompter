@@ -252,7 +252,7 @@ $('del').onclick = () => {
 };
 
 /* ---------- 提詞 ---------- */
-const prefs = Object.assign({ size: innerWidth < 600 ? 44 : 64, width: 14, pal: 'white', feel: 'flexible', eye: 24, lang: 'zh-TW', mirror: false, showheard: true, nopunct: true, nopause: false, shift: 0 }, ls.get('prefs', {}));
+const prefs = Object.assign({ size: innerWidth < 600 ? 44 : 64, width: 14, pal: 'white', feel: 'flexible', eye: 24, lag: 0.5, lang: 'zh-TW', mirror: false, showheard: true, nopunct: true, nopause: false, shift: 0 }, ls.get('prefs', {}));
 let tokens = [], lines = [], spans = [], rows = [], tracker, ses, runToks = [], live = [], liveCut = 0, liveTimes = [], lastText = 0, listening = false, wake = null, handsOff = 0, endTimer = 0, shownPos = -1, shownLine = -1, storeTimer = 0;
 const clock = () => Date.now() - ses.t0;
 
@@ -321,17 +321,17 @@ function applyPrefs() {
   document.querySelectorAll('[data-pal]').forEach(b => b.tagName === 'BUTTON' && b.setAttribute('aria-pressed', b.dataset.pal === prefs.pal));
   $('smaller').disabled = prefs.size <= SIZES[0]; $('bigger').disabled = prefs.size >= SIZES.at(-1);
   $('heard').style.visibility = prefs.showheard ? '' : 'hidden';
-  for (const k of ['size', 'eye', 'lang', 'width']) $(k).value = prefs[k];
+  for (const k of ['size', 'eye', 'lag', 'lang', 'width']) $(k).value = prefs[k];
   for (const k of ['mirror', 'showheard', 'nopunct', 'nopause']) $(k).checked = prefs[k];
   $('shift').value = prefs.shift;
   if (view === 'prompter') {
     $('roll').style.paddingTop = eyeY() + 'px';
-    $('guide').style.top = eyeY() + 'px';
+    $('guide').style.top = 0;
     paint(true);
   }
 }
 const eyeY = () => Math.round($('stage').clientHeight * prefs.eye / 100);
-for (const k of ['size', 'eye', 'width', 'lang', 'mirror', 'showheard', 'nopunct', 'nopause', 'shift']) $(k).addEventListener('input', () => {
+for (const k of ['size', 'eye', 'lag', 'width', 'lang', 'mirror', 'showheard', 'nopunct', 'nopause', 'shift']) $(k).addEventListener('input', () => {
   const n = $(k);
   handsOff = 0; prefs[k] = n.type === 'checkbox' ? n.checked : k === 'lang' ? n.value : +n.value || 0;
   ls.set('prefs', prefs);
@@ -343,9 +343,9 @@ const SIZES = [28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 92, 104, 120, 140];
 function resize(d) {
   const v = d > 0 ? SIZES.find(x => x > prefs.size) : SIZES.findLast(x => x < prefs.size);
   if (!v) return;
-  const keep = [vis, look, run, runV], live = listening;
+  const keep = [vis, visV, run, runV], live = listening;
   setPref('size', v);
-  if (live) { [vis, look, run, runV] = keep; mark(true); place(pathAt(run)); kick(); }
+  if (live) { [vis, visV, run, runV] = keep; mark(true); place(pathAt(run)); point(0); kick(); }
 }
 $('smaller').onclick = () => resize(-1);
 $('bigger').onclick = () => resize(1);
@@ -358,12 +358,12 @@ $('closeopts').onclick = () => $('opts').click();
 addEventListener('resize', () => view === 'prompter' && applyPrefs());
 
 /* ---------- 動畫 ----------
-   tracker.pos 是辨識確認的位置，一次跳好幾個字；vis 是畫面上填色的位置，按你的語速連續前進。
+   tracker.pos 是辨識確認的位置，比嘴巴慢、一次跳好幾個字。
+   vis 是「估計你正在念的字」：填色、箭頭、捲動三個都只看它，所以不會各指各的。
    每一格畫面只改一個字的填色和捲動量，所以手機也順。 */
-let vis = 0, rate = 4.2, heardAt = 0, moveAt = 0, movePos = 0, topY = 0, vel = 0, raf = 0, lastT = 0, filling = null, rowTop = [], spanTop = [], first = [], count = [];
-let lineStart = 0;   // 這次從哪個字開始念：還沒開口前不提早捲
-const EARLY = 1.2;   // 提早幾秒的份量換行
-const LEAD = 2.5;   // 辨識會慢半拍，最多先往前填幾個字
+let vis = 0, visV = 0, rate = 4.2, heardAt = 0, moveAt = 0, movePos = 0, topY = 0, vel = 0, raf = 0, lastT = 0, filling = null, rowTop = [], spanTop = [], first = [], count = [];
+// prefs.lag：辨識大約比嘴巴慢幾秒。每支手機不同、網頁量不到，所以讓人自己微調。寧可少估：慢一點還看得到字，超前就找不到自己念到哪
+let rateS = 4.2, beat = 0.6, rest = [], spoke = [];
 function measure() {
   rowTop = rows.map(r => r.offsetTop);
   spanTop = []; first = []; count = [];
@@ -412,21 +412,32 @@ function progressInfo() {
   const t = pos >= endPos() ? '念完了' : '剩' + mins(tokens.length - pos);
   if ($('left').textContent !== t) $('left').textContent = t;
 }
-// 辨識一定比嘴巴慢，所以捲動看的是「再往前幾個字」：填色照實際辨識，行則提早就位
-let look = 0;
-function ahead() {
-  if (vis < look - 9) look = vis;                                    // 倒回去重念
-  if (listening && vis > lineStart + 0.5 && performance.now() - heardAt < 1500) look = Math.max(look, Math.min(tokens.length - 1, vis + Math.min(7, Math.max(2.5, rate * EARLY))));
-  return Math.max(look, vis);
+// 從確認的位置往前推 sec 秒會念到哪。逗號、句號會換氣，推過去要多花時間，才不會你停下來它還往前跑
+function reach(p, sec) {
+  const top = Math.min(tokens.length, p + Math.max(6, Math.ceil(beat * rateS) + 3));
+  while (p < top) {
+    const cost = 1 / rateS + (rest[p] || 0);
+    if (sec < cost) return p + Math.min(1, sec * rateS);
+    sec -= cost; p++;
+  }
+  return top;
+}
+function guess(quiet) {
+  const pos = tracker.pos;
+  if (pos >= endPos()) return tokens.length;
+  if (quiet > beat + 0.9) return pos;                                  // 真的停下來了：接下來要念的就是 pos
+  return reach(pos, prefs.lag + Math.min(quiet, beat * 1.15));
 }
 /* 像片尾字幕那樣連續往上流，不是一行一行跳。
    path[t]：念到第 t 個字時該捲到哪裡（同一行念到一半，就捲了半行），前後幾個字平均過，長短行之間速度才不會忽快忽慢。
-   run：捲動目前走到第幾個字，用你的語速等速前進，只慢慢修正誤差。
+   run：捲動目前走到第幾個字，平滑地跟著 vis。
    slip：跳句、倒回時和新位置的距離，平滑收到 0。 */
-let path = [0], rowH = 60, run = 0, runV = 0, slip = 0, slipV = 0, pull = 4.5, rateS = 4.2;
+let path = [0], rowH = 60, run = 0, runV = 0, slip = 0, slipV = 0, pull = 4.5, arrowRow = 0, hop = 0, arrowY = 0, spanH = 0;
 function chart() {
   const n = tokens.length, y = new Float64Array(n + 1), R = 5;
-  rowH = parseFloat(getComputedStyle($('roll')).lineHeight) || 60;
+  rowH = parseFloat(getComputedStyle($('roll')).lineHeight) || 60; spanH = spans[0]?.offsetHeight || rowH;
+  const text = cur.text;
+  rest = tokens.map((t, i) => { const c = text.slice(t.e, tokens[i + 1]?.s ?? t.e); return /[。！？!?\n]/.test(c) ? 0.45 : /[，、；：,;:]/.test(c) ? 0.15 : 0; });
   for (let a = 0; a < n;) {
     let b = a + 1; while (b < n && spanTop[b] === spanTop[a]) b++;
     const next = b < n ? spanTop[b] : spanTop[a];
@@ -438,15 +449,11 @@ function chart() {
 }
 function pathAt(p) { const t = Math.min(path.length - 1, Math.max(0, p)), i = Math.floor(t); return path[i] + ((path[i + 1] ?? path[i]) - path[i]) * (t - i); }
 // 從畫面現在的地方，平滑接到目前這句
-function anchor(v = 0) { run = ahead(); runV = 0; slip = topY - pathAt(run); slipV = v; pull = Math.abs(slip) > rowH * 5 ? 7.5 : 4.5; }
+function anchor(v = 0) { run = vis; runV = 0; slip = topY - pathAt(run); slipV = v; pull = Math.abs(slip) > rowH * 5 ? 6 : 4; }
 function glide(dt) {
-  const far = ahead(), quiet = listening ? performance.now() - heardAt : Infinity, talking = quiet < 900;
-  if (far < run - 5 && vis < run - 9 || far > run + 14) anchor(vel);                     // 倒回或跳到遠處
-  // 你停下來，畫面也停；停久一點就慢慢滑回，讓接下來要念的字在箭頭旁邊等你
-  const to = talking ? far : quiet > 1300 ? vis + 0.5 : Math.min(run, far);
-  rateS += (rate - rateS) * (1 - Math.exp(-dt / 1.2));
-  const want = Math.min(rateS * 1.7, Math.max(quiet > 1300 ? -4 : 0, (talking ? rateS : 0) + (to - run) * (talking ? 0.9 : 1.6)));
-  runV += (want - runV) * (1 - Math.exp(-dt / 0.35));
+  if (Math.abs(vis - run) > 14) anchor(vel);                                           // 倒回或跳到遠處
+  const want = Math.max(-4, Math.min(rateS * 2, Math.min(visV, rateS) * 0.8 + (vis - run) * 1.1));
+  runV += (want - runV) * (1 - Math.exp(-dt / 0.6));
   run = Math.min(tokens.length, Math.max(0, run + runV * dt));
   const w = pull; slipV += (-w * w * slip - 2 * w * slipV) * dt; slip += slipV * dt;
   if (Math.abs(slip) < 0.3 && Math.abs(slipV) < 3) slip = slipV = 0;
@@ -458,10 +465,20 @@ function place(y) {   // 整數部分用捲動、小數部分用位移，慢速�
   topY = y; const n = Math.round(y);
   $('stage').scrollTop = n; $('roll').style.translate = `0 ${(n - y).toFixed(2)}px`;
 }
+// 箭頭貼著正在念的那一行走，換行時很快滑到下一行，不會指在兩行中間
+function point(dt) {
+  if (!tokens.length) return;
+  const t = Math.min(tokens.length - 1, Math.max(0, Math.floor(vis + rateS * (visV > 0.5 ? 0.12 : 0) + 0.05)));
+  if (spanTop[t] !== spanTop[arrowRow]) { hop = dt ? hop + spanTop[arrowRow] - spanTop[t] : 0; if (Math.abs(hop) > rowH * 3) hop = 0; }
+  arrowRow = t; hop *= dt ? Math.exp(-dt / 0.06) : 0; if (Math.abs(hop) < 0.3) hop = 0;
+  arrowY = spanTop[t] - topY + hop;
+  const g = $('guide').style, h = prefs.size * 1.65, y = arrowY + (spanH - h) / 2;
+  g.transform = `translateY(${y.toFixed(1)}px)`; g.opacity = y > $('stage').clientHeight - h * 0.6 ? 0 : 1;
+}
 // 立刻到位（開啟、改字級、轉向時用）；平常換位置用 kick() 讓動畫自己追上
 function paint(force) {
   if (!lines.length) return;
-  if (force) { measure(); vis = tracker.pos; if (!listening) look = lineStart = vis; mark(true); progressInfo(); vel = 0; if (Date.now() >= handsOff) { run = ahead(); runV = slip = slipV = 0; place(pathAt(run)); peek(); } return; }
+  if (force) { measure(); vis = tracker.pos; visV = 0; mark(true); progressInfo(); vel = 0; if (Date.now() >= handsOff) { run = vis; runV = slip = slipV = 0; place(pathAt(run)); peek(); } point(0); return; }
   progressInfo(); kick();
 }
 function kick() { if (!raf) { lastT = 0; raf = requestAnimationFrame(frame); } }
@@ -469,23 +486,34 @@ function frame(now) {
   raf = 0;
   if (view !== 'prompter' || !lines.length) return;
   const dt = Math.min(0.05, lastT ? (now - lastT) / 1000 : 0.016); lastT = now;
-  const pos = tracker.pos, end = tokens.length;
-  if (pos < vis - LEAD - 1) vis = pos;                                   // 倒回去重念：直接退回
+  const quiet = listening && heardAt ? (performance.now() - heardAt) / 1000 : Infinity, to = guess(quiet);
+  rateS += (rate - rateS) * (1 - Math.exp(-dt / 0.8));
+  if (to < vis - 8) { vis = to; visV = 0; }                                              // 倒回去重念：直接退回
   else {
-    const talking = listening && performance.now() - heardAt < 700 && pos > 0;
-    const cap = pos >= endPos() ? end : Math.min(end, talking ? pos + LEAD : Math.max(pos, vis));
-    const speed = vis < pos ? Math.max(rate * 1.15, (pos - vis) * 5) : rate * Math.max(0.15, 1 - (vis - pos) / LEAD);
-    vis = Math.min(Math.max(cap, vis), vis + speed * dt);
+    const moving = to > tracker.pos && quiet < beat, d = to - vis;
+    const want = Math.max(quiet > beat + 0.9 ? -3 : 0, Math.min(Math.max(rateS * 2, d * 3), (moving ? rateS : 0) + d * 2.5));
+    visV += (want - visV) * (1 - Math.exp(-dt / 0.12));
+    vis = Math.min(tokens.length, Math.max(0, vis + visV * dt));
+    if (Math.abs(to - vis) < 0.05 && Math.abs(visV) < 0.2) { vis = to; visV = 0; }
   }
   mark(false);
   let still = true;
   if (Date.now() < handsOff) { topY = $('stage').scrollTop; anchor(); still = !listening; $('roll').style.translate = ''; peek(); }
   else still = glide(dt);
-  if (listening || !still || vis < pos) raf = requestAnimationFrame(frame);
+  point(dt);
+  if (listening || !still || visV || vis !== to) raf = requestAnimationFrame(frame);
 }
-function pace() {   // 從確認的位置估你的語速
+// 看最近幾秒「總共念了幾個字 ÷ 花了幾秒」，換氣時間另外扣掉；辨識一次送很多字時也不會誤以為你念很快
+function pace() {
   const now = performance.now(), d = tracker.pos - movePos, s = (now - moveAt) / 1000;
-  if (d > 0 && d < 15 && s > 0.15 && s < 3) rate = Math.min(9, Math.max(2.5, rate * 0.8 + (d / s) * 0.2));
+  // 這段時間送來的字數夠多，表示你一直在念，只是手機隔很久才送一次；字太少就是你停頓了，不算進節奏
+  if (d > 0 && d < 40 && s > 0.05 && s < 5 && d > s * rate * 0.55) beat += (Math.min(4, Math.max(0.3, s)) - beat) * 0.3;
+  if (d > 0 && d < 30 && s < 5) {
+    let br = 0; for (let t = movePos; t < tracker.pos; t++) br += rest[t] || 0;
+    spoke.push([d, Math.max(0.05, s - br)]); if (spoke.length > 14) spoke.shift();
+    let n = 9, sec = 9 / 4.2; for (const [a, b] of spoke) { n += a; sec += b; }
+    rate = Math.min(8, Math.max(2.2, n / sec));
+  }
   moveAt = now; movePos = tracker.pos;
 }
 // 沒在聽的時候可以慢慢往下看，不會自己彈回來；看不到目前這句時才出現「回到目前這句」
@@ -550,7 +578,7 @@ function onText(text) {
     if (keepCut >= 0) liveCut = keepCut; else { runToks = moved.slice(0, -keepCut); liveCut = 0; }
     tracker.seen = moved.length;
   }
-  if (hit) { heardAt = performance.now(); cue(false); pace(); if (hit.back) look = lineStart = vis = Math.min(vis, tracker.pos); paint(); storeSoon(); }
+  if (hit) { heardAt = performance.now(); cue(false); pace(); if (hit.back) { vis = Math.min(vis, tracker.pos); visV = 0; } paint(); storeSoon(); }
   if (tailing) return;
   say(tracker.lost ? '還沒對上講稿。照稿念下一句就會接上，或直接點你要念的那句。' : '');
   clearTimeout(endTimer);
@@ -606,7 +634,7 @@ function play() {
   else if ((ses.done && tracker.pos < 4) || clock() - (ses.pauses.at(-1)?.a ?? clock()) > 12e5) { (ses.recs ||= [0]).push(clock()); ses.done = false; }
   const p = ses.pauses[ses.pauses.length - 1];
   if (p && p.b == null) p.b = clock();
-  lastText = clock(); listening = true; recenter();
+  lastText = clock(); listening = true; heardAt = 0; recenter();
   fresh = true; setMic('wait'); say(ASK); note('press start'); listener.start(prefs.lang); paint();
 }
 // 按下暫停後再收大約一秒，已經說出口、還在辨識的最後幾個字才不會漏掉
@@ -633,7 +661,7 @@ function jump(pos) {
   if (tailing) tailing.ask = false;
   if (listening) listener.flush(); else { listener.settle(); onCommit(); }
   if (ses.t0) stash();
-  tracker.seek(pos); ses.pos = vis = look = lineStart = movePos = tracker.pos; moveAt = 0;
+  tracker.seek(pos); ses.pos = vis = movePos = tracker.pos; moveAt = heardAt = visV = 0;
   openRun(tracker.pos);
   recenter(); $('heard').textContent = ''; say(''); clearTimeout(endTimer);
   paint();
