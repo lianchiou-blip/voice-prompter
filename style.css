@@ -130,3 +130,7 @@ fieldset{border:0;margin:0;padding:0}legend{padding:0 0 4px}
 #prompter:not([hidden])~#toast{bottom:calc(152px + env(safe-area-inset-bottom));z-index:4}
 @media(max-height:500px) and (orientation:landscape){#prompter:not([hidden])~#toast{bottom:16px;right:120px}}
 @media(max-height:350px) and (orientation:landscape){#left{display:none}#bar button{min-height:40px}#zoom button{height:40px;min-height:40px}}
+/* 編輯頁的提示放在底部按鈕上方，不擋「刪除」「開始提詞」 */
+#editor:not([hidden])~#toast{bottom:calc(88px + env(safe-area-inset-bottom))}
+@media(max-width:600px){#editor:not([hidden])~#toast{bottom:calc(140px + env(safe-area-inset-bottom))}}
+@media(max-width:350px){.seg{gap:6px}.seg button{padding:8px 2px;font-size:15px}}

@@ -119,6 +119,30 @@ test('句子重新起頭，前半句不會留在字幕裡', () => {
   const h = '大家好我是小安今天天氣很好我們一起去吃飯公園散步吧'; // 真的多說的字還是要留著
   assert(E.review(S, [{ from: 0, to: 30, text: h, times: [...h].map((_, i) => i * 200) }])[1].takes[0].read.map(x => x.t).join('').includes('吃飯'));
 });
+// 一路餵給跟稿，倒回時照 app.js 的做法切成兩段，再校對
+function live(S, said, step = 3) {
+  const toks = E.tokenize(S), tr = new E.Tracker(toks, 'flexible'), runs = [], all = E.tokenize(said, false).map((t, i) => ({ ...t, t: i * 200 }));
+  let h = [], from = 0, to = 0; const put = a => a.length && runs.push({ from, to, text: a.map(t => t.ch).join(''), times: a.map(t => t.t) });
+  for (let i = 0; i < all.length; i += step) {
+    h = h.concat(all.slice(i, i + step)); const r = tr.feed(h);
+    if (r?.back) { put(h.slice(0, r.cut)); from = to = r.from; h = h.slice(r.cut); tr.seen = h.length; }
+    to = Math.max(to, tr.pos);
+  }
+  put(h); const r = E.review(S, runs);
+  return { bad: r.filter(l => !l.silent && !l.takes[l.pick]?.clean).map(l => l.text), extras: r.extras.map(x => x.text) };
+}
+const PHONE = '後來我發現，問題不是時間不夠。\n而是注意力一直被打斷。\n第一個方法，把手機放在另一個房間。\n你會發現，工作變得輕鬆很多。\n第二個方法，把最重要的事情放在早上做。';
+test('重念時前一句不會掉字', () => {
+  const p = PHONE.replace(/[^\u4e00-\u9fff\n]/g, ''), L = p.split('\n');
+  for (let k = 1; k < L.length; k++) for (let n = 4; n <= L[k].length; n++) for (const step of [1, 2, 3, 4]) {
+    const r = live(PHONE, L.slice(0, k).join('') + L[k].slice(0, n) + L.slice(k).join(''), step);
+    assert.deepEqual(r.bad, [], `第 ${k} 句念 ${n} 字後重念，每次 ${step} 字`);
+  }
+});
+test('脫稿的話裡有下一句開頭的字，不會把那個字吃掉', () => {
+  const L = PHONE.replace(/[^\u4e00-\u9fff\n]/g, '').split('\n'), r = live(PHONE, L.slice(0, 3).join('') + '對了我跟你們說我昨天真的忘記把手機放外面' + L.slice(3).join(''));
+  assert.deepEqual(r.bad, []); assert.deepEqual(r.extras, ['對了我跟你們說我昨天真的忘記把手機放外面']);
+});
 test('長稿速度', () => {
   const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);
   tr.seek(1500); let t = Date.now(); for (let i = 0; i < 50; i++) tr.feed(h.slice(0, 1500 + i));

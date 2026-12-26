@@ -175,7 +175,40 @@
       if (hit.end === pos) return null;
       const back = hit.end < pos;
       this.pos = hit.end;
-      return { pos: hit.end, back, from: hit.start, cut: base + hit.h0 };
+      if (!back) return { pos: hit.end, back, from: hit.start, cut: base + hit.h0 };
+      // 剛開始重念時只聽到三四個字，對上的位置可能差幾個字，附近都試一次、挑最像的。
+      // 分數封頂：很久以前念過的一長串一定很像，不能因此蓋過剛剛重念的這幾個字
+      let r = null;
+      for (let rest = 0; rest <= hit.rest; rest++) for (let e = Math.max(1, hit.end - 6); e <= Math.min(pos, hit.end + 6); e++) {
+        const x = this.restart(heard, heard.length - rest, e), v = Math.min(x.best, 8) - rest * 1.5 - Math.abs(e - hit.end) * 0.05;
+        if (!r || v > r.v) r = { ...x, v, e };
+      }
+      if (r.e >= pos) { this.pos = pos; this.miss += fresh; return null; }      // 其實還停在原地（多半是閒聊講到前面的詞），不算重念
+      this.pos = r.e;
+      return { pos: r.e, back, from: r.from, cut: r.cut };
+    }
+    // 倒回時找出「從哪個字開始重念」：從剛對上的地方往回一字一字比，連續幾個字對不上就是重念的起點。
+    // 只看比對路徑會從前一句中間切開，前一句的字幕就掉字
+    restart(heard, m, end) {
+      const M = Math.min(m, 160), N = Math.min(end, 160), DROP = 3.5;
+      let prev = [0], best = 0, cut = m, from = end;
+      for (let j = 1; j <= N && j <= DROP; j++) prev[j] = -j;
+      for (let i = 1; i <= M; i++) {
+        const row = []; let live = false;
+        for (let j = 0; j <= N; j++) {
+          let s = prev[j] != null ? prev[j] - 1 : -99;
+          if (j && row[j - 1] != null) s = Math.max(s, row[j - 1] - 1);
+          if (j && prev[j - 1] != null) {
+            const L = level(heard[m - i].ch, this.t[end - j].ch), d = prev[j - 1] + (L > 1 ? 2 : L ? 1.2 : -1.5);
+            if (d > s) s = d;
+            if (L && d >= s && d > best) { best = d; cut = m - i; from = end - j; }
+          }
+          if (s >= best - DROP) { row[j] = s; live = true; }
+        }
+        if (!live) break;
+        prev = row;
+      }
+      return { cut, from, best };
     }
     scan(h, lo, hi, wide) {
       const m = h.length, n = hi - lo, pos = this.pos;
@@ -287,7 +320,7 @@
   }
 
   // 找出「講稿沒有、多說的一整段話」：連續對不上講稿的字超過 7 個。回傳 [{a,b,after,before}]，a/b 是聽到的字的範圍
-  function asides(ops, heard, lines, again) {
+  function asides(ops, heard, lines, again, script) {
     const list = ops.filter(o => o.hi != null), si = new Map(), found = [];
     for (const o of list) if (o.k !== 'ins') si.set(o.hi, o.si);
     let c = null;
@@ -311,6 +344,14 @@
       let p = a - 1, q = b;
       while (p >= 0 && !si.has(p)) p--;
       while (q < heard.length && !si.has(q)) q++;
+      // 閒聊裡剛好有下一句的字（「我跟你們說」的「你」），會把下一句的開頭搶走：把字還給講稿
+      if (si.has(q) && q === b) {
+        let k = si.get(q) - 1; const low = si.has(p) ? si.get(p) : -1;
+        while (k > low && b - 1 > a && level(heard[b - 1].ch, script[k].ch) >= 2) { b--; k--; }
+        // 上一句的結尾也一樣
+        let f = low + 1;
+        while (si.has(p) && p === a - 1 && f <= k && !lines.some(l => l.a === f) && b - 1 > a && level(heard[a].ch, script[f].ch) >= 2) { a++; f++; }
+      }
       const after = lineOf(si.get(p)), before = lineOf(si.get(q));
       if (after != null && after === before) continue;   // 插在一句話中間：留在那一句裡，順序才對
       out.push({ a, b, after, before });
@@ -335,7 +376,7 @@
       };
       const again = restarts(ops, heard, lines, script);
       if (again.length) drop(again);
-      const more = asides(ops, left.map(i => heard[i]), lines, ri > 0).map(x => ({ ...x, a: left[x.a], b: left[x.b - 1] + 1 }));
+      const more = asides(ops, left.map(i => heard[i]), lines, ri > 0, script).map(x => ({ ...x, a: left[x.a], b: left[x.b - 1] + 1 }));
       if (more.length) {
         drop(more);
         for (const x of more) extras.push({ run: ri, key: 'x' + run.times[x.a], text: said(heard.slice(x.a, x.b)), t0: run.times[x.a], t1: run.times[x.b - 1], after: x.after, before: x.before, at: x.before ?? (x.after != null ? x.after + 1 : Math.max(0, lines.findIndex(l => l.b > run.from))) });
@@ -351,16 +392,22 @@
         if (!byLine.has(li)) byLine.set(li, []);
         byLine.get(li).push(o);
       }
+      const spoken = new Set([...byLine].filter(([, v]) => v.some(o => o.k === 'ok' || o.k === 'sub')).map(([k]) => k));
       for (const [k, list] of byLine) {
-        const l = lines[k], ok = list.filter(o => o.k === 'ok').length, used = list.filter(o => o.hi != null);
+        const l = lines[k], hits = list.filter(o => o.k === 'ok' || o.k === 'sub');
+        // half：這次只念了半句，而且前後的句子都沒接著念（從中間切開、念到一半又重來）
+        const half = !!hits.length && ((!spoken.has(k - 1) && hits[0].si > l.a) || (!spoken.has(k + 1) && hits.at(-1).si < l.b - 1));
+        const ok = list.filter(o => o.k === 'ok').length, used = list.filter(o => o.hi != null);
         if (!used.length || (!ok && l.b > l.a && used.length < 3)) continue;
-        takes[k].push({ run: ri, cover: ok / Math.max(1, l.b - l.a), t0: run.times[used[0].hi], t1: run.times[used[used.length - 1].hi], ...compose(text, script, l, list, heard) });
+        takes[k].push({ run: ri, half, cover: ok / Math.max(1, l.b - l.a), t0: run.times[used[0].hi], t1: run.times[used[used.length - 1].hi], ...compose(text, script, l, list, heard) });
       }
     });
     const out = lines.map((l, k) => {
       const ts = takes[k];
       let pick = -1;
-      ts.forEach((t, i) => { if (t.cover >= 0.5) pick = i; });
+      // 用最後一次；但最後一次只念半句、前面有完整的，就用完整的那次
+      const whole = ts.some(t => t.cover >= 0.5 && !t.half);
+      ts.forEach((t, i) => { if (t.cover >= 0.5 && !(whole && t.half)) pick = i; });
       if (pick < 0) ts.forEach((t, i) => { if (pick < 0 || t.cover >= ts[pick].cover) pick = i; });
       return { ...l, text: text.slice(l.s, l.e).trim(), silent: l.a === l.b, takes: ts, pick };
     });
