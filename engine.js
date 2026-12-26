@@ -121,7 +121,7 @@
 
   const TAIL = 20;
   class Tracker {
-    constructor(tokens) { this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; }
+    constructor(tokens) { this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; }
     get lost() { return this.miss >= 10; }
     seek(pos) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; }
     // heard：這一輪到目前為止聽到的 token。回傳 null 或 {pos, back, from, cut}
@@ -132,7 +132,8 @@
       if (h.length < 2) return null;
       const pos = this.pos;
       let hit = this.scan(h, Math.max(0, pos - 60), Math.min(this.t.length, pos + 60), false);
-      if (!hit && this.miss + fresh >= 10) hit = this.scan(h, 0, this.t.length, true);
+      // 全文搜尋比較花力氣，每多聽到 4 個字才找一次
+      if (!hit && this.miss + fresh >= 10 && Math.abs(heard.length - this.wideAt) >= 4) { this.wideAt = heard.length; hit = this.scan(h, 0, this.t.length, true); }
       if (!hit) { this.miss += fresh; return null; }
       this.miss = 0;
       if (hit.end === pos) return null;

@@ -356,7 +356,9 @@ function onCommit() {
   if (!ses) return;
   runToks = runToks.concat(live.slice(liveCut)); live = []; liveCut = 0; liveTimes = [];
 }
+const ASK = '等待麥克風授權… 手機詢問時請按「允許」。';
 const WHY = {
+  stuck: '語音辨識沒有回應。請再按一次「開始」；還是不行，請關掉這個分頁重新打開，或到「顯示」最下面複製診斷紀錄。',
   'not-allowed': self.claude?.use
     ? '沒有麥克風權限。Claude App 裡不能用麥克風，請改用 Safari 或 Chrome；如果之前按過不允許，請到這一頁的權限選單改成允許。（not-allowed）'
     : '麥克風被擋住了。請在網址列旁的網站設定把麥克風改成「允許」，重新整理後再按「開始」。如果是從 LINE 打開的，請改用 Safari 或 Chrome。（not-allowed）',
@@ -366,11 +368,18 @@ const WHY = {
   none: '這個瀏覽器沒有語音辨識，請改用 Chrome 或 Safari。現在仍可點句子或按方向鍵換句。',
 };
 WHY['service-not-allowed'] = '語音辨識被關閉了。iPhone／iPad 請到「設定 › 一般 › 鍵盤」打開「啟用聽寫」，並用 Safari 開啟這一頁。（service-not-allowed）';
+// 診斷紀錄：存在這台裝置，就算頁面當掉，重開後還看得到
+const diag = ls.get('diag', []);
+function note(t) { diag.push(new Date().toTimeString().slice(0, 8) + ' ' + t); diag.splice(0, diag.length - 40); ls.set('diag', diag); }
+{ let last = Date.now(); setInterval(() => { const d = Date.now() - last - 1000; last = Date.now(); if (d > 1500 && !document.hidden && listening) note(`page blocked ${d}ms`); }, 1000); }
+addEventListener('error', e => note('js ' + e.message));
+$('diag').onclick = async () => { const t = [navigator.userAgent, `${innerWidth}x${innerHeight}`, ...diag].join('\n'); try { await navigator.clipboard.writeText(t); toast('已複製診斷紀錄，貼給我就能查'); } catch { $('diagtext').hidden = false; $('diagtext').value = t; $('diagtext').select(); } };
 const listener = new Listener({
+  log: note,
   text: onText, commit: onCommit,
   state(s, why) {
-    if (s === 'live') setMic('live');
-    else if (s === 'retry') say('網路不穩，正在重新連線…');
+    if (s === 'live') { setMic('live'); awake(true); if ($('msg').textContent === ASK) say(''); }
+    else if (s === 'retry') say(why === 'quiet' ? '還沒聽到你的聲音，正在重新啟動辨識…' : '網路不穩，正在重新連線…');
     else if (listening) { pause(); if (why) say(WHY[why] || WHY.network); }
   },
 });
@@ -380,7 +389,7 @@ function setMic(s) {
   $('mic').querySelector('use').setAttribute('href', s === 'live' ? '#i-pause' : '#i-mic');
   $('mic').lastElementChild.textContent = s === 'live' ? '暫停' : s === 'wait' ? '準備中' : ses?.t0 ? '繼續' : '開始';
 }
-async function awake(on) { try { if (on) wake = await navigator.wakeLock.request('screen'); else { await wake?.release(); wake = null; } } catch {} }
+async function awake(on) { try { if (on && wake) return; if (on) wake = await navigator.wakeLock.request('screen'); else { await wake?.release(); wake = null; } } catch {} }
 function play() {
   if (!Listener.ok) return say(WHY.none);
   say(''); $('panel').hidden = true; $('opts').setAttribute('aria-expanded', false); $('toreview').classList.remove('hot');
@@ -389,7 +398,7 @@ function play() {
   const p = ses.pauses[ses.pauses.length - 1];
   if (p && p.b == null) p.b = clock();
   lastText = clock(); listening = true; handsOff = 0;
-  setMic('wait'); listener.start(prefs.lang); awake(true); paint();
+  setMic('wait'); say(ASK); note('press start'); listener.start(prefs.lang); paint();
 }
 function pause() {
   if (!listening) return;
