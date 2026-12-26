@@ -184,7 +184,7 @@ $('del').onclick = () => {
 };
 
 /* ---------- 提詞 ---------- */
-const prefs = Object.assign({ size: innerWidth < 600 ? 44 : 64, width: 14, pal: 'white', eye: 24, lang: 'zh-TW', mirror: false, showheard: true, nopunct: true, nopause: false, shift: 0 }, ls.get('prefs', {}));
+const prefs = Object.assign({ size: innerWidth < 600 ? 44 : 64, width: 14, pal: 'white', feel: 'flexible', eye: 24, lang: 'zh-TW', mirror: false, showheard: true, nopunct: true, nopause: false, shift: 0 }, ls.get('prefs', {}));
 let tokens = [], lines = [], spans = [], rows = [], tracker, ses, runToks = [], live = [], liveCut = 0, liveTimes = [], lastText = 0, listening = false, wake = null, handsOff = 0, endTimer = 0, shownPos = -1, shownLine = -1, storeTimer = 0;
 const clock = () => Date.now() - ses.t0;
 
@@ -202,7 +202,7 @@ function drawPrompter() {
   }
   const text = cur.text;
   tokens = E.tokenize(text); lines = E.splitLines(text, tokens);
-  tracker = new E.Tracker(tokens);
+  tracker = new E.Tracker(tokens, prefs.feel);
   if (ses.pos >= tokens.length - 2) ses.pos = 0;
   tracker.seek(ses.pos);
   spans = []; rows = [];
@@ -235,7 +235,7 @@ function drawPrompter() {
     rows[i] = d;
     return d;
   }));
-  shownPos = -1; shownLine = -1;
+  shownPos = -1; shownLine = -1; filling = null; measure();
   openRun(tracker.pos); say('');
   $('heard').textContent = '';
   applyPrefs(); setMic('idle');
@@ -248,6 +248,7 @@ function applyPrefs() {
   p.dataset.pal = prefs.pal;
   p.classList.toggle('mirror', prefs.mirror);
   document.querySelectorAll('[data-size]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.size === prefs.size));
+  document.querySelectorAll('[data-feel]').forEach(b => b.setAttribute('aria-pressed', b.dataset.feel === prefs.feel));
   document.querySelectorAll('[data-pal]').forEach(b => b.tagName === 'BUTTON' && b.setAttribute('aria-pressed', b.dataset.pal === prefs.pal));
   $('heard').style.visibility = prefs.showheard ? '' : 'hidden';
   for (const k of ['size', 'eye', 'lang', 'width']) $(k).value = prefs[k];
@@ -270,44 +271,109 @@ for (const k of ['size', 'eye', 'width', 'lang', 'mirror', 'showheard', 'nopunct
 const setPref = (k, v) => { prefs[k] = v; ls.set('prefs', prefs); applyPrefs(); };
 document.querySelectorAll('button[data-size]').forEach(b => b.onclick = () => setPref('size', +b.dataset.size));
 document.querySelectorAll('button[data-pal]').forEach(b => b.onclick = () => setPref('pal', b.dataset.pal));
+document.querySelectorAll('button[data-feel]').forEach(b => b.onclick = () => { setPref('feel', b.dataset.feel); if (tracker) { const p = tracker.pos; tracker = new E.Tracker(tokens, prefs.feel); tracker.seek(p); } });
 $('closeopts').onclick = () => $('opts').click();
 addEventListener('resize', () => view === 'prompter' && applyPrefs());
 
-function lineAt(pos) {
-  // 剩最後一個字就先亮下一句，抵銷辨識的延遲
-  const p = Math.min(tokens.length - 1, pos);
-  let i = lines.findIndex(l => l.b > p);
-  if (i < 0) i = lines.length - 1;
-  if (pos >= lines[i].b - 1 && lines[i].b - lines[i].a > 3 && pos > lines[i].a) { let j = i + 1; while (j < lines.length && lines[j].a === lines[j].b) j++; if (j < lines.length) i = j; }
-  return i;
+/* ---------- 動畫 ----------
+   tracker.pos 是辨識確認的位置，一次跳好幾個字；vis 是畫面上填色的位置，按你的語速連續前進。
+   每一格畫面只改一個字的填色和捲動量，所以手機也順。 */
+let vis = 0, rate = 4.2, heardAt = 0, moveAt = 0, movePos = 0, topY = 0, vel = 0, raf = 0, lastT = 0, filling = null, rowTop = [], spanTop = [], first = [], count = [];
+const LEAD = 2.5;   // 辨識會慢半拍，最多先往前填幾個字
+const calm = matchMedia('(prefers-reduced-motion:reduce)');
+function measure() {
+  rowTop = rows.map(r => r.offsetTop);
+  spanTop = []; first = []; count = [];
+  lines.forEach((l, i) => { for (let t = l.a; t < l.b; t++) {
+    const same = t > l.a && spans[t] === spans[t - 1];
+    first[t] = same ? first[t - 1] : t; count[first[t]] = t - first[t] + 1;
+    spanTop[t] = same ? spanTop[t - 1] : rowTop[i] + spans[t].offsetTop;
+  } });
 }
-function paint(force) {
+function lineAt(p) {
+  const i = lines.findIndex(l => l.b > p + 0.3);
+  if (i >= 0) return i;
+  let k = lines.length - 1; while (k > 0 && lines[k].a === lines[k].b) k--;
+  return k;
+}
+function mark(force) {
   if (!lines.length) return;
-  const pos = tracker.pos, li = lineAt(pos);
+  const pos = Math.floor(vis), li = lineAt(vis);
   if (pos !== shownPos || force) {
     const lo = force || shownPos < 0 ? 0 : Math.min(pos, shownPos), hi = force || shownPos < 0 ? tokens.length : Math.max(pos, shownPos);
-    for (let t = lo; t < hi; t++) if (spans[t] !== spans[t - 1] || t === lo) spans[t].classList.toggle('r', t < pos);
+    for (let t = lo; t < hi; t++) if (t === first[t]) spans[t].classList.toggle('r', t + count[t] <= pos);
     shownPos = pos;
-    $('track').firstElementChild.style.transform = `scaleX(${pos / Math.max(1, tokens.length)})`;
-    $('left').textContent = pos >= tokens.length - 1 ? '念完了' : '剩' + mins(tokens.length - pos);
   }
+  const f = pos < tokens.length ? first[pos] : null, node = f == null ? null : spans[f], part = f == null ? 0 : (vis - f) / count[f];
+  if (filling && filling !== node) { filling.classList.remove('f'); filling.style.removeProperty('--f'); }
+  if (node && part > 0.02) { if (filling !== node) node.classList.add('f'); node.style.setProperty('--f', (part * 100).toFixed(0) + '%'); filling = node; } else { node?.classList.remove('f'); filling = null; }
   if (li !== shownLine || force) {
-    rows.forEach((r, i) => { r.classList.toggle('past', i < li); r.classList.toggle('cur', i === li); r.classList.toggle('next', i === li + 1); if (i === li) r.setAttribute('aria-current', 'true'); else r.removeAttribute('aria-current'); });
+    const lo = force || shownLine < 0 ? 0 : Math.min(li, shownLine), hi = force || shownLine < 0 ? rows.length : Math.max(li, shownLine) + 2;
+    for (let i = lo; i < Math.min(hi, rows.length); i++) {
+      const c = rows[i].classList;
+      c.toggle('past', i < li); c.toggle('cur', i === li); c.toggle('next', i === li + 1);
+      if (i === li) rows[i].setAttribute('aria-current', 'true'); else rows[i].removeAttribute('aria-current');
+    }
     shownLine = li;
   }
-  follow(force);
 }
-function follow(now) {
-  if (Date.now() < handsOff) return;
-  const l = lines[shownLine], t = Math.min(Math.max(tracker.pos, l.a), l.b - 1);
-  const node = l.b > l.a && t > l.a ? spans[t] : rows[shownLine];
-  const top = Math.round(node.getBoundingClientRect().top - $('roll').getBoundingClientRect().top - eyeY());
-  if (Math.abs(top - (follow.top ?? -1)) < 4 && !now) return;
-  follow.top = top;
-  $('stage').scrollTo({ top, behavior: now || matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth' });
+function progressInfo() {
+  const pos = tracker.pos;
+  $('track').firstElementChild.style.transform = `scaleX(${pos / Math.max(1, tokens.length)})`;
+  const t = pos >= tokens.length - 1 ? '念完了' : '剩' + mins(tokens.length - pos);
+  if ($('left').textContent !== t) $('left').textContent = t;
+}
+const goal = () => {
+  const l = lines[shownLine], t = Math.min(Math.max(Math.floor(vis), l.a), l.b - 1);
+  return Math.max(0, (l.b > l.a ? spanTop[t] : rowTop[shownLine]) - eyeY());
+};
+function place(y) {   // 整數部分用捲動、小數部分用位移，慢速移動才不會一格一格跳
+  topY = y; const n = Math.round(y);
+  $('stage').scrollTop = n; $('roll').style.translate = calm.matches ? '' : `0 ${(n - y).toFixed(2)}px`;
+}
+// 立刻到位（開啟、改字級、轉向時用）；平常換位置用 kick() 讓動畫自己追上
+function paint(force) {
+  if (!lines.length) return;
+  if (force) { measure(); vis = tracker.pos; mark(true); progressInfo(); vel = 0; place(goal()); return; }
+  progressInfo(); kick();
+}
+function kick() { if (!raf) { lastT = 0; raf = requestAnimationFrame(frame); } }
+function frame(now) {
+  raf = 0;
+  if (view !== 'prompter' || !lines.length) return;
+  const dt = Math.min(0.05, lastT ? (now - lastT) / 1000 : 0.016); lastT = now;
+  const pos = tracker.pos, end = tokens.length;
+  if (calm.matches || pos < vis - LEAD - 1) vis = pos;                                   // 倒回去重念：直接退回
+  else {
+    const talking = listening && performance.now() - heardAt < 700 && pos > 0;
+    const cap = pos >= end - 1 ? end : Math.min(end, talking ? pos + LEAD : Math.max(pos, vis));
+    const speed = vis < pos ? Math.max(rate * 1.15, (pos - vis) * 5) : rate * Math.max(0.15, 1 - (vis - pos) / LEAD);
+    vis = Math.min(Math.max(cap, vis), vis + speed * dt);
+  }
+  mark(false);
+  let still = true;
+  if (Date.now() < handsOff) { topY = $('stage').scrollTop; vel = 0; still = false; $('roll').style.translate = ''; }
+  else {
+    const d = goal() - topY, w = 7;                                                      // 臨界阻尼彈簧：不過衝，中途改目標也不頓
+    if (calm.matches) place(goal());
+    else if (Math.abs(d) > 0.4 || Math.abs(vel) > 4) { vel += (w * w * d - 2 * w * vel) * dt; place(topY + vel * dt); still = false; }
+    else if (d) { vel = 0; place(goal()); }
+  }
+  if (listening || !still || vis < pos) raf = requestAnimationFrame(frame);
+}
+function pace() {   // 從確認的位置估你的語速
+  const now = performance.now(), d = tracker.pos - movePos, s = (now - moveAt) / 1000;
+  if (d > 0 && d < 15 && s > 0.15 && s < 3) rate = Math.min(9, Math.max(2.5, rate * 0.8 + (d / s) * 0.2));
+  moveAt = now; movePos = tracker.pos;
 }
 // 手動捲動時先放手 4 秒
-for (const ev of ['touchmove', 'wheel']) $('stage').addEventListener(ev, () => { handsOff = Date.now() + 4000; follow.top = null; }, { passive: true });
+for (const ev of ['touchmove', 'wheel']) $('stage').addEventListener(ev, () => { handsOff = Date.now() + 4000; kick(); }, { passive: true });
+// KTV 式的起唱倒數；你先開口就立刻收起來
+let cueTimer = 0;
+function cue(on) {
+  clearTimeout(cueTimer); $('cue').hidden = !on;
+  if (on) { $('cue').style.top = Math.max(6, eyeY() - 30) + 'px'; cueTimer = setTimeout(() => cue(false), 3000); }
+}
 
 /* 一「輪」= 一次連續往前念。倒回去重念就開新的一輪，校對時採用最後念的那次 */
 function openRun(from) {
@@ -347,10 +413,10 @@ function onText(text) {
     if (keepCut >= 0) liveCut = keepCut; else { runToks = moved.slice(0, -keepCut); liveCut = 0; }
     tracker.seen = moved.length;
   }
-  if (hit) { paint(); storeSoon(); }
+  if (hit) { heardAt = performance.now(); cue(false); pace(); if (hit.back) vis = Math.min(vis, tracker.pos); paint(); storeSoon(); }
   say(tracker.lost ? '還沒對上講稿。照稿念下一句就會接上，或直接點你要念的那句。' : '');
   clearTimeout(endTimer);
-  if (tracker.pos >= tokens.length - 1) endTimer = setTimeout(() => { if (listening) { pause(); say('念完了。可以校對字幕，或點任一句重念。'); $('toreview').classList.add('hot'); } }, 2500);
+  if (tracker.pos >= tokens.length - 2) endTimer = setTimeout(() => { if (listening) { pause(); $('toreview').classList.add('hot'); askExport(); } }, 1800);
 }
 function onCommit() {
   if (!ses) return;
@@ -378,7 +444,7 @@ const listener = new Listener({
   log: note,
   text: onText, commit: onCommit,
   state(s, why) {
-    if (s === 'live') { setMic('live'); awake(true); if ($('msg').textContent === ASK) say(''); }
+    if (s === 'live') { setMic('live'); awake(true); if (fresh) { fresh = false; cue(true); } if ($('msg').textContent === ASK) say(''); }
     else if (s === 'retry') say(why === 'quiet' ? '還沒聽到你的聲音，正在重新啟動辨識…' : '網路不穩，正在重新連線…');
     else if (listening) { pause(); if (why) say(WHY[why] || WHY.network); }
   },
@@ -398,19 +464,19 @@ function play() {
   const p = ses.pauses[ses.pauses.length - 1];
   if (p && p.b == null) p.b = clock();
   lastText = clock(); listening = true; handsOff = 0;
-  setMic('wait'); say(ASK); note('press start'); listener.start(prefs.lang); paint();
+  fresh = true; setMic('wait'); say(ASK); note('press start'); listener.start(prefs.lang); paint();
 }
 function pause() {
   if (!listening) return;
   clearTimeout(endTimer);
   listening = false; listener.stop();
   ses.pauses.push({ a: clock(), b: null });
-  setMic('idle'); awake(false); store();
+  cue(false); setMic('idle'); awake(false); store();
 }
 function jump(pos) {
   if (listening) listener.flush(); else onCommit();
   if (ses.t0) stash();
-  tracker.seek(pos); ses.pos = tracker.pos;
+  tracker.seek(pos); ses.pos = vis = movePos = tracker.pos; moveAt = 0;
   openRun(tracker.pos);
   handsOff = 0; $('heard').textContent = ''; say(''); clearTimeout(endTimer);
   paint();
@@ -435,7 +501,7 @@ $('restart').onclick = () => {
   if (old.t0) { save(s); toast('已清空這篇的紀錄，從頭開始', '復原', () => { s.session = old; ses = null; save(s); if (cur === s) go(view); }); }
 };
 addEventListener('keydown', e => {
-  if (view !== 'prompter' || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+  if (view !== 'prompter' || $('export').open || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
   const k = e.key;
   if (k === ' ' && e.target.tagName !== 'BUTTON') listening ? pause() : play();
   else if (['ArrowDown', 'ArrowRight', 'PageDown'].includes(k)) step(1);
@@ -448,12 +514,39 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && vie
 addEventListener('pagehide', () => view === 'prompter' && store());
 
 /* ---------- 校對 ---------- */
+let fresh = false;
 let result = [], only = null, editing = -1;
+function compute() { result = E.review(ses.src, ses.runs.filter(r => r.text)); ses.edits ||= {}; ses.picks ||= {}; }
+/* 念完：問要不要輸出文字講稿 */
+let which = 'said';
+function askExport() {
+  compute(); which = 'said'; $('edone').textContent = '';
+  const use = result.map((r, i) => i).filter(i => !result[i].silent), diff = use.filter(i => pickOf(i) && differs(i) && ses.edits[i] == null).length, miss = use.filter(i => !pickOf(i)).length;
+  $('esum').textContent = diff || miss ? `有 ${[diff && `${diff} 句跟講稿不一樣`, miss && `${miss} 句沒念到`].filter(Boolean).join('、')}。` : '每一句都跟講稿一樣。';
+  $('eshare').hidden = !navigator.share || !!self.claude?.use;
+  drawExport(); $('export').showModal();
+}
+const chosen = () => which === 'said' ? txt() : result.filter(r => !r.silent).map(r => tidy(r.text.replace(/【[^】]*】|（[^）]*）/g, ''))).join('\n');
+function drawExport() { document.querySelectorAll('[data-which]').forEach(b => b.setAttribute('aria-pressed', b.dataset.which === which)); $('epre').textContent = chosen(); $('epre').scrollTop = 0; }
+document.querySelectorAll('[data-which]').forEach(b => b.onclick = () => { which = b.dataset.which; drawExport(); });
+$('ecopy').onclick = async () => {
+  try { await navigator.clipboard.writeText(chosen()); $('edone').textContent = '已複製，可以貼到剪輯軟體或備忘錄。'; }
+  catch { getSelection().selectAllChildren($('epre')); $('edone').textContent = '自動複製沒成功，文字已選取，請長按複製。'; }
+};
+const fileName = () => (cur.title || '講稿').replace(/[\\/:*?"<>|]/g, '') + (which === 'said' ? '（實際念的）' : '') + '.txt';
+$('esave').onclick = async () => {
+  if (self.claude?.use) { try { await saver.save({ filename: fileName(), data: chosen() }); $('edone').textContent = '已下載。'; } catch { $('edone').textContent = '沒有下載，請改用「複製文字」。'; } return; }
+  el('a', { href: URL.createObjectURL(new Blob(['\ufeff' + chosen()], { type: 'text/plain' })), download: fileName() }).click(); $('edone').textContent = '已下載文字檔。';
+};
+$('eshare').onclick = async () => { try { await navigator.share({ title: cur.title, text: chosen() }); } catch {} };
+$('ereview').onclick = () => { $('export').close(); go('review'); };
+$('eagain').onclick = () => { $('export').close(); jump(0); };
+$('eclose').onclick = () => $('export').close();
+$('export').onclick = e => { if (e.target === $('export')) $('export').close(); };
 function drawReview() {
   ses = cur.session;
   if (!ses?.runs?.length) return go('library');
-  result = E.review(ses.src, ses.runs.filter(r => r.text));
-  ses.edits ||= {}; ses.picks ||= {};
+  compute();
   $('rtitle').textContent = cur.title || '未命名';
   editing = -1;
   if (only === null) only = 'diff';

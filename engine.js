@@ -7,6 +7,8 @@
 
   // 台灣口音常混的音視為同音：ㄓ/ㄗ、ㄔ/ㄘ、ㄕ/ㄙ、ㄥ/ㄣ
   const fuzz = p => p.replace(/^([zcs])h/, '$1').replace(/([ie])ng/, '$1n');
+  // 更寬的音近：ㄋ/ㄌ/ㄖ、ㄏ/ㄈ、ㄤ/ㄢ、ㄨㄛ/ㄛ/ㄡ。只用來跟稿，校對時仍算不同字
+  const loose = p => p.replace(/^[nr](?=.)/, 'l').replace(/^f/, 'h').replace(/ang$/, 'an').replace(/(uo|ou)$/, 'o');
   const cache = new Map();
   function readings(ch) {
     let r = cache.get(ch);
@@ -14,7 +16,7 @@
       const c = ch === '兩' || ch === '两' ? '二' : ch;
       let tone = isHan(c) ? py.pinyin(c, { multiple: true, toneType: 'num', type: 'array' }) : [c.toLowerCase()];
       tone = [...new Set(tone.map(fuzz))];
-      r = { tone, base: [...new Set(tone.map(t => t.replace(/\d$/, '')))] };
+      r = { tone, base: [...new Set(tone.map(t => isHan(c) ? loose(t.replace(/\d$/, '')) : t))] };
       cache.set(ch, r);
     }
     return r;
@@ -120,8 +122,13 @@
   }
 
   const TAIL = 20;
+  // near 往前一點、skip 跳句、back 倒回、wide 全文找、lost 幾個字對不上就開始全文找
+  const FEEL = {
+    steady: { near: 4, skip: 7, back: 10, wide: 14, lost: 10 },
+    flexible: { near: 3.2, skip: 5.4, back: 8, wide: 11, lost: 6 },
+  };
   class Tracker {
-    constructor(tokens) { this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; }
+    constructor(tokens, feel) { this.f = FEEL[feel] || FEEL.flexible; this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; }
     get lost() { return this.miss >= 10; }
     seek(pos) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; }
     // heard：這一輪到目前為止聽到的 token。回傳 null 或 {pos, back, from, cut}
@@ -133,7 +140,7 @@
       const pos = this.pos;
       let hit = this.scan(h, Math.max(0, pos - 60), Math.min(this.t.length, pos + 60), false);
       // 全文搜尋比較花力氣，每多聽到 4 個字才找一次
-      if (!hit && this.miss + fresh >= 10 && Math.abs(heard.length - this.wideAt) >= 4) { this.wideAt = heard.length; hit = this.scan(h, 0, this.t.length, true); }
+      if (!hit && this.miss + fresh >= this.f.lost && Math.abs(heard.length - this.wideAt) >= 4) { this.wideAt = heard.length; hit = this.scan(h, 0, this.t.length, true); }
       if (!hit) { this.miss += fresh; return null; }
       this.miss = 0;
       if (hit.end === pos) return null;
@@ -161,10 +168,10 @@
           row[j] = c;
           if (c && L && i >= m - 3) {
             const start = lo + c.j0, end = lo + j, skip = Math.max(0, start - pos);
-            let need = 4, cost = (m - i) * 0.6;
-            if (end < pos) { need = 10; cost += 2 + (pos - end) * 0.04; }      // 回頭重念：證據要夠
-            else if (skip > 2) { need = 7 + Math.min(skip, 60) * 0.08; cost += skip * 0.06; } // 跳句
-            if (wide) need = 14;
+            let need = this.f.near, cost = (m - i) * 0.6;
+            if (end < pos) { need = this.f.back; cost += 2 + (pos - end) * 0.04; }      // 回頭重念：證據要夠
+            else if (skip > 2) { need = this.f.skip + Math.min(skip, 60) * 0.08; cost += skip * 0.06; } // 跳句
+            if (wide) need = this.f.wide;
             const s = c.s - cost;
             if (c.s >= need && c.m >= 2 && (c.r >= 2 || end - pos <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0 };
           }
