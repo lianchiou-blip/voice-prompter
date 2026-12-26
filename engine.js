@@ -1,0 +1,276 @@
+/* 跟稿引擎：把講稿和辨識結果都換成「讀音」再比對，所以辨識成同音字也跟得上。 */
+(function (root) {
+  const py = root.pinyinPro || (typeof require === 'function' ? require('./pinyin-pro.js') : null);
+  const NUM = '零一二三四五六七八九';
+  const isHan = c => /[\u3400-\u9fff\uf900-\ufaff]/.test(c);
+  const isLatin = c => /[A-Za-z\u00c0-\u024f]/.test(c);
+
+  // 台灣口音常混的音視為同音：ㄓ/ㄗ、ㄔ/ㄘ、ㄕ/ㄙ、ㄥ/ㄣ
+  const fuzz = p => p.replace(/^([zcs])h/, '$1').replace(/([ie])ng/, '$1n');
+  const cache = new Map();
+  function readings(ch) {
+    let r = cache.get(ch);
+    if (!r) {
+      const c = ch === '兩' || ch === '两' ? '二' : ch;
+      let tone = isHan(c) ? py.pinyin(c, { multiple: true, toneType: 'num', type: 'array' }) : [c.toLowerCase()];
+      tone = [...new Set(tone.map(fuzz))];
+      r = { tone, base: [...new Set(tone.map(t => t.replace(/\d$/, '')))] };
+      cache.set(ch, r);
+    }
+    return r;
+  }
+  const meet = (a, b) => a.some(x => b.includes(x));
+  // 3 同字、2 同音同調、1 音近、0 不同
+  function level(a, b) {
+    if (a === b) return 3;
+    const x = readings(a), y = readings(b);
+    return meet(x.tone, y.tone) ? 2 : isHan(a) && isHan(b) && meet(x.base, y.base) ? 1 : 0;
+  }
+
+  function sayInt(s) {
+    if (s.length > 12 || (s.length > 1 && s[0] === '0')) return [...s].map(d => NUM[d]).join('');
+    let n = Number(s);
+    if (!n) return '零';
+    const four = v => {
+      let out = '', gap = false;
+      [[1000, '千'], [100, '百'], [10, '十'], [1, '']].forEach(([u, name]) => {
+        const d = Math.floor(v / u) % 10;
+        if (d) { if (gap && out) out += '零'; out += NUM[d] + name; gap = false; } else gap = true;
+      });
+      return out;
+    };
+    let out = '', first = true, need = false;
+    [[1e8, '億'], [1e4, '萬'], [1, '']].forEach(([u, name]) => {
+      const v = Math.floor(n / u) % 1e4;
+      if (v) { if (!first && (v < 1000 || need)) out += '零'; out += four(v) + name; first = false; need = false; }
+      else if (!first) need = true;
+    });
+    return out.replace(/^一十/, '十');
+  }
+  function sayNumber(raw, next) {
+    const pct = /[%％]$/.test(raw);
+    const [i, f] = raw.replace(/[,%％]/g, '').split('.');
+    const year = !f && !pct && i.length === 4 && (next === '年' || /^(19|20)/.test(i));
+    let out = year ? [...i].map(d => NUM[d]).join('') : sayInt(i);
+    if (f) out += '點' + [...f].map(d => NUM[d]).join('');
+    return (pct ? '百分之' : '') + out;
+  }
+
+  // 每個 token = 一個會念出來的音；s/e 是它在原文的位置。括號裡的是提示，不用念。
+  function tokenize(text, notes = true) {
+    const src = String(text).replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
+    const re = /【[^】\n]*】|\[[^\]\n]*\]|（[^）\n]*）|\([^)\n]*\)|\d[\d,]*(?:\.\d+)?[%％]?|[\s\S]/g;
+    const out = [];
+    let m, prevEnd = -1;
+    const push = (ch, s, e) => {
+      const last = out[out.length - 1];
+      out.push({ ch, s, e, sp: !!last && isLatin(ch) && isLatin(last.ch) && s !== prevEnd });
+      prevEnd = e;
+    };
+    const walk = (str, off) => {
+      re.lastIndex = 0;
+      const r = new RegExp(re.source, 'g');
+      let k;
+      while ((k = r.exec(str))) {
+        const t = k[0], s = off + k.index, e = s + t.length;
+        if (t.length > 1 && /^[【\[（(]/.test(t)) { if (!notes) walk(t.slice(1, -1), s + 1); }
+        else if (/^\d/.test(t)) for (const c of sayNumber(t.replace(/,+$/, ''), str[k.index + t.length])) push(c, s, e);
+        else if (isHan(t) || isLatin(t)) push(t, s, e);
+      }
+    };
+    walk(src, 0);
+    return out;
+  }
+
+  // 切成提詞／字幕用的短句；p 是段落編號，a/b 是 token 範圍
+  function splitLines(text, tokens) {
+    const lines = [];
+    let para = 0, start = 0, depth = 0;
+    const cut = end => {
+      if (text.slice(start, end).trim()) lines.push({ s: start, e: end, p: para });
+      start = end;
+    };
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if ('【（([「『《“'.includes(c)) depth++;
+      if ('】）)]」』》”'.includes(c)) depth = Math.max(0, depth - 1);
+      if (c === '\n') { cut(i); start = i + 1; para++; depth = 0; continue; }
+      const stop = '。！？!?；;…'.includes(c), comma = '，,：:'.includes(c) && !/\d/.test(text[i + 1] || '');
+      if (stop || (comma && !depth)) {
+        let j = i + 1;
+        while (j < text.length && '。！？!?；;…」』”）)'.includes(text[j])) { if ('」』”）)'.includes(text[j])) depth = Math.max(0, depth - 1); j++; }
+        cut(j); i = j - 1;
+      }
+    }
+    cut(text.length);
+    let t = 0;
+    for (const l of lines) {
+      l.a = t;
+      while (t < tokens.length && tokens[t].s < l.e) t++;
+      l.b = t;
+    }
+    // 太短的句子併回同段前一句
+    const out = [];
+    for (const l of lines) {
+      const q = out[out.length - 1];
+      if (q && q.p === l.p && (l.b - l.a < 4 || q.b - q.a < 4) && l.b - q.a <= 16) { q.e = l.e; q.b = l.b; }
+      else out.push(l);
+    }
+    return out;
+  }
+
+  const TAIL = 20;
+  class Tracker {
+    constructor(tokens) { this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; }
+    get lost() { return this.miss >= 10; }
+    seek(pos) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; }
+    // heard：這一輪到目前為止聽到的 token。回傳 null 或 {pos, back, from, cut}
+    feed(heard) {
+      const fresh = Math.max(0, heard.length - this.seen);
+      this.seen = heard.length;
+      const base = Math.max(0, heard.length - TAIL), h = heard.slice(base);
+      if (h.length < 2) return null;
+      const pos = this.pos;
+      let hit = this.scan(h, Math.max(0, pos - 60), Math.min(this.t.length, pos + 60), false);
+      if (!hit && this.miss + fresh >= 10) hit = this.scan(h, 0, this.t.length, true);
+      if (!hit) { this.miss += fresh; return null; }
+      this.miss = 0;
+      if (hit.end === pos) return null;
+      const back = hit.end < pos;
+      this.pos = hit.end;
+      return { pos: hit.end, back, from: hit.start, cut: base + hit.h0 };
+    }
+    scan(h, lo, hi, wide) {
+      const m = h.length, n = hi - lo, pos = this.pos;
+      let prev = new Array(n + 1).fill(null), best = null;
+      // 連續對不上就放棄這條路徑，免得脫稿時被前文的高分一路帶著漂走
+      const alive = (c, cost) => c && c.s > cost && c.s - cost >= c.top - 6;
+      for (let i = 1; i <= m; i++) {
+        const row = new Array(n + 1).fill(null);
+        for (let j = 1; j <= n; j++) {
+          const L = level(h[i - 1].ch, this.t[lo + j - 1].ch);
+          let c = null;
+          const d = prev[j - 1], u = prev[j], l = row[j - 1];
+          if (L) {
+            const g = L > 1 ? 2 : 1.2;
+            c = d ? { s: d.s + g, top: Math.max(d.top, d.s + g), r: d.r + 1, m: d.m + 1, j0: d.j0, i0: d.i0 } : { s: g, top: g, r: 1, m: 1, j0: j - 1, i0: i - 1 };
+          } else if (alive(d, 1.5)) c = { ...d, s: d.s - 1.5, r: 0 };
+          if (alive(u, 1) && (!c || u.s - 1 > c.s)) c = { ...u, s: u.s - 1, r: 0 };
+          if (alive(l, 1) && (!c || l.s - 1 > c.s)) c = { ...l, s: l.s - 1, r: 0 };
+          row[j] = c;
+          if (c && L && i >= m - 3) {
+            const start = lo + c.j0, end = lo + j, skip = Math.max(0, start - pos);
+            let need = 4, cost = (m - i) * 0.6;
+            if (end < pos) { need = 10; cost += 2 + (pos - end) * 0.04; }      // 回頭重念：證據要夠
+            else if (skip > 2) { need = 7 + Math.min(skip, 60) * 0.08; cost += skip * 0.06; } // 跳句
+            if (wide) need = 14;
+            const s = c.s - cost;
+            if (c.s >= need && c.m >= 2 && (c.r >= 2 || end - pos <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0 };
+          }
+        }
+        prev = row;
+      }
+      return best;
+    }
+  }
+
+  // 事後逐字比對：heard 整段對到講稿 [a,b)，兩端的講稿可以沒念到
+  function align(script, heard, a, b) {
+    const m = heard.length, n = b - a, W = n + 1;
+    const dir = new Uint8Array((m + 1) * W);
+    let prev = new Float32Array(W), cur = new Float32Array(W);
+    for (let i = 1; i <= m; i++) {
+      cur[0] = -i; dir[i * W] = 2;
+      for (let j = 1; j <= n; j++) {
+        const L = level(heard[i - 1].ch, script[a + j - 1].ch);
+        let s = prev[j - 1] + [-1.2, 0.8, 2, 2.2][L], k = 1;
+        if (prev[j] - 1 > s) { s = prev[j] - 1; k = 2; }
+        const del = i === m ? 0 : 1;
+        if (cur[j - 1] - del > s) { s = cur[j - 1] - del; k = 3; }
+        cur[j] = s; dir[i * W + j] = k;
+      }
+      [prev, cur] = [cur, prev];
+    }
+    const ops = [];
+    let i = m, j = n;
+    while (i > 0) {
+      const k = dir[i * W + j];
+      if (k === 1) { const L = level(heard[i - 1].ch, script[a + j - 1].ch); ops.push({ k: L >= 2 ? 'ok' : 'sub', si: a + j - 1, hi: i - 1 }); i--; j--; }
+      else if (k === 2) { ops.push({ k: 'ins', si: a + j, hi: i - 1 }); i--; }
+      else { ops.push({ k: 'del', si: a + j - 1 }); j--; }
+    }
+    return ops.reverse();
+  }
+
+  // runs：[{from,to,text,times}]，每次倒回去重念就是新的一輪。回傳每一句的所有版本與建議採用的版本
+  function review(text, runs) {
+    const script = tokenize(text), lines = splitLines(text, script);
+    const takes = lines.map(() => []);
+    runs.forEach((run, ri) => {
+      const heard = tokenize(run.text, false);
+      if (!heard.length) return;
+      const ops = align(script, heard, Math.max(0, run.from - 6), Math.min(script.length, Math.max(run.to, run.from) + 25));
+      const byLine = new Map();
+      let li = lines.findIndex(l => l.b > run.from);
+      if (li < 0) li = lines.length - 1;
+      const first = ops.find(o => o.k === 'ok' || o.k === 'sub');
+      if (first) li = lines.findIndex(l => l.b > first.si);
+      for (const o of ops) {
+        if (o.k !== 'ins') while (li < lines.length - 1 && lines[li].b <= o.si) li++;
+        if (!byLine.has(li)) byLine.set(li, []);
+        byLine.get(li).push(o);
+      }
+      for (const [k, list] of byLine) {
+        const l = lines[k], ok = list.filter(o => o.k === 'ok').length, used = list.filter(o => o.hi != null);
+        if (!used.length || (!ok && l.b > l.a && used.length < 3)) continue;
+        takes[k].push({ run: ri, cover: ok / Math.max(1, l.b - l.a), t0: run.times[used[0].hi], t1: run.times[used[used.length - 1].hi], ...compose(text, script, l, list, heard) });
+      }
+    });
+    return lines.map((l, k) => {
+      const ts = takes[k];
+      let pick = -1;
+      ts.forEach((t, i) => { if (t.cover >= 0.5) pick = i; });
+      if (pick < 0) ts.forEach((t, i) => { if (pick < 0 || t.cover >= ts[pick].cover) pick = i; });
+      return { ...l, text: text.slice(l.s, l.e).trim(), silent: l.a === l.b, takes: ts, pick };
+    });
+  }
+
+  function compose(text, script, l, ops, heard) {
+    const state = new Map(), ins = new Map();
+    const word = o => (heard[o.hi].sp ? ' ' : '') + heard[o.hi].ch;
+    for (const o of ops) {
+      if (o.k === 'ins') ins.set(o.si, (ins.get(o.si) || '') + word(o));
+      else state.set(o.si, o.k === 'sub' ? word(o) : o.k);
+    }
+    const read = [], orig = [];
+    const add = (arr, t, k) => { if (!t) return; const q = arr[arr.length - 1]; if (q && q.k === k) q.t += t; else arr.push({ t, k }); };
+    let at = l.s, i = l.a;
+    const gap = to => { const g = text.slice(at, to); add(orig, g, ''); add(read, g.replace(/【[^】\n]*】|\[[^\]\n]*\]|（[^）\n]*）|\([^)\n]*\)/g, ''), ''); at = to; };
+    while (i < l.b) {
+      let j = i + 1;
+      while (j < l.b && script[j].s === script[i].s) j++;       // 同一個數字拆成的多個音要一起處理
+      gap(script[i].s);
+      const src = text.slice(script[i].s, script[i].e);
+      let same = true, said = '';
+      for (let q = i; q < j; q++) {
+        const extra = ins.get(q) || '', st = state.get(q);
+        if (q > i && extra) same = false;
+        if (q === i) add(read, extra, 'ins'); else said += extra;
+        if (st !== 'ok') same = false;
+        if (st === 'ok') said += script[q].ch; else if (st && st !== 'del') said += st;
+      }
+      if (same) { add(read, src, ''); add(orig, src, ''); }
+      else { add(read, said, 'sub'); add(orig, src, said ? 'sub' : 'del'); }
+      at = script[i].e; i = j;
+    }
+    const tail = ins.get(l.b) || '';
+    add(read, tail, 'ins');
+    gap(l.e);
+    const trim = a => { if (a[0]) a[0].t = a[0].t.trimStart(); if (a.length) a[a.length - 1].t = a[a.length - 1].t.trimEnd(); return a.filter(x => x.t); };
+    trim(read); trim(orig);
+    return { read, orig, clean: ![...read, ...orig].some(x => x.k) };
+  }
+
+  const api = { tokenize, splitLines, Tracker, review, level, sayNumber };
+  if (typeof module === 'object' && module.exports) module.exports = api; else root.Engine = api;
+})(typeof self !== 'undefined' ? self : globalThis);

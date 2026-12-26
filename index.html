@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>跟稿提詞機</title>
+<meta name="claude:search" content="會聽聲音自動跟稿的提詞機。載入講稿後對著手機或平板念，畫面會跟著聲音捲到下一句；念完可逐句校對實際念的字並匯出字幕。高對比大字介面，提詞畫面可選黑底白字、黑底黃字、白底黑字。Teleprompter, autocue, voice-following script reader.">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-file" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 16v4h16v-4"/></symbol>
+<symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></symbol>
+<symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></symbol>
+<symbol id="i-redo" viewBox="0 0 24 24"><path d="M4 5v5h5M4.6 10A8 8 0 114 14"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M4 6h10M4 12h7M4 18h5M13 17l3 3 5-7"/></symbol>
+<symbol id="i-type" viewBox="0 0 24 24"><path d="M3 19L8.500 5 14 19M5 14.500h7M15.500 19l3-8 3 8M16.500 16.500h4"/></symbol>
+</defs></svg>
+
+<main id="library" class="page" hidden>
+  <header class="top"><h1>講稿</h1><claude-share></claude-share></header>
+  <div class="tools">
+    <button id="new" class="go"><svg><use href="#i-plus"/></svg>新增講稿</button>
+    <button id="pick"><svg><use href="#i-file"/></svg>載入檔案</button>
+    <input id="file" type="file" accept=".txt,.md,.docx,text/plain" multiple hidden>
+    <input id="search" type="search" placeholder="搜尋標題或內容" aria-label="搜尋標題或內容">
+  </div>
+  <div id="list"></div>
+  <p id="sync" class="dim"></p>
+</main>
+
+<main id="editor" class="page" hidden>
+  <header class="top"><button data-go="library" class="quiet"><svg><use href="#i-back"/></svg>講稿</button><span id="saved" class="dim" role="status"></span></header>
+  <label class="field" for="title">標題</label>
+  <input id="title" autocomplete="off">
+  <label class="field" for="body">講稿內容</label>
+  <p id="hint" class="dim">換行就是換段。寫在【】或（）裡的是給自己看的提示，念的時候會略過。</p>
+  <textarea id="body" aria-describedby="hint"></textarea>
+  <div class="foot"><span id="count" class="dim"></span><button id="del" class="quiet">刪除</button><button id="read" class="go"><svg><use href="#i-mic"/></svg>開始提詞</button></div>
+</main>
+
+<main id="prompter" hidden>
+  <div id="stage"><div id="roll"></div></div>
+  <svg id="guide" viewBox="0 0 12 20" aria-hidden="true"><path d="M0 0l12 10L0 20z"/></svg>
+  <div id="msg" role="status" hidden></div>
+  <div id="dock">
+    <div id="track"><i></i></div>
+    <div id="info"><span id="heard"></span><span id="left"></span></div>
+    <div id="bar">
+      <button id="exit" class="idle"><svg><use href="#i-back"/></svg>離開</button>
+      <button id="redo"><svg><use href="#i-redo"/></svg>重念這段</button>
+      <button id="mic"><svg><use href="#i-mic"/></svg><span>開始</span></button>
+      <button id="toreview" class="idle"><svg><use href="#i-check"/></svg>校對</button>
+      <button id="opts" class="idle" aria-expanded="false" aria-controls="panel"><svg><use href="#i-type"/></svg>顯示</button>
+    </div>
+  </div>
+  <div id="panel" role="group" aria-label="顯示設定" hidden>
+    <fieldset><legend>我離螢幕多遠</legend><div class="seg" id="dist"><button data-size="40">手持</button><button data-size="56">桌上</button><button data-size="80">一兩公尺外</button></div></fieldset>
+    <label>字級 <input id="size" type="range" min="28" max="140"></label>
+    <fieldset><legend>配色</legend><div class="seg" id="pals"><button data-pal="white">黑底白字</button><button data-pal="yellow">黑底黃字</button><button data-pal="paper">白底黑字</button></div></fieldset>
+    <label>每行最多字數（越少，眼睛越不會左右飄） <input id="width" type="range" min="6" max="24"></label>
+    <label>目前這句的高度（調到靠近鏡頭） <input id="eye" type="range" min="4" max="60"></label>
+    <label>語言 <select id="lang"><option value="zh-TW">中文（台灣）</option><option value="zh-CN">中文（普通話）</option><option value="en-US">English</option></select></label>
+    <label class="tick"><input id="mirror" type="checkbox"> 鏡像（提詞玻璃用）</label>
+    <label class="tick"><input id="showheard" type="checkbox"> 顯示聽到的字</label>
+    <div class="two"><button id="restart">清空紀錄重來</button><button id="closeopts" class="go">完成</button></div>
+  </div>
+</main>
+
+<main id="review" class="page" hidden>
+  <header class="top"><button data-go="library" class="quiet"><svg><use href="#i-back"/></svg>講稿</button><button id="more"><svg><use href="#i-mic"/></svg>繼續提詞</button></header>
+  <h1 id="rtitle"></h1>
+  <div id="sum" role="group" aria-label="篩選句子"></div>
+  <ol id="lines"></ol>
+  <section id="out">
+    <h2>匯出字幕</h2>
+    <label class="tick"><input id="nopunct" type="checkbox"> 去掉逗號和句號</label>
+    <label class="tick"><input id="nopause" type="checkbox"> 按暫停時，攝影機也停了</label>
+    <label>字幕整體往後移 <input id="shift" type="number" step="0.1" inputmode="decimal"> 秒</label>
+    <div class="tools"><button id="copy" class="go">複製文字</button><button id="copysrt">複製 SRT</button><button id="savesrt">下載 SRT</button></div>
+    <p id="done" class="dim" role="status"></p>
+  </section>
+</main>
+<div id="toast" role="status" hidden></div>
+<script src="pinyin-pro.js"></script>
+<script src="engine.js"></script>
+<script src="speech.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

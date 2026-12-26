@@ -1,0 +1,85 @@
+// 執行：node test.js
+const E = require('./engine.js'), assert = require('assert');
+const T = `你有沒有發現，越努力的人越容易焦慮？
+因為我們總是在跟別人比較。【停頓】看到別人升遷，就覺得自己不夠好；看到別人出國，就覺得自己白活了。
+但是，人生不是一百公尺短跑，而是一場馬拉松。2026年，我想用 ChatGPT 幫我省下30%的時間。
+所以今天我要分享三個方法，讓你慢慢找回自己的節奏。
+第一個方法，每天早上給自己10分鐘，什麼都不做。
+第二個方法，把手機放在客廳充電，不要帶進房間。
+第三個方法，睡前寫下三件今天做得好的事情。`;
+const tok = E.tokenize(T), lines = E.splitLines(T, tok);
+const at = s => tok.findIndex(t => t.s >= T.indexOf(s));
+let n = 0;
+const test = (name, f) => { f(); n++; console.log('ok  ' + name); };
+// 模擬即時辨識：文字一個一個長出來
+function speak(tr, s, heard = []) {
+  const all = E.tokenize(s, false), ev = [];
+  for (let i = 1; i <= all.length; i++) { const r = tr.feed(heard.concat(all.slice(0, i))); if (r) ev.push(r); }
+  return { ev, heard: heard.concat(all) };
+}
+const near = (a, b, d = 2) => assert(Math.abs(a - b) <= d, `位置 ${a}，預期 ${b}`);
+const run = (from, to, text) => ({ from, to, text, times: E.tokenize(text, false).map((_, i) => i * 200) });
+const said = l => l.takes[l.pick].read.map(x => x.t).join('');
+const find = (r, s) => r.find(l => l.text.includes(s));
+
+test('數字念法', () => {
+  for (const [a, b] of [['30%', '百分之三十'], ['10', '十'], ['105', '一百零五'], ['12000', '一萬二千'], ['3.5', '三點五'], ['10005', '一萬零五'], ['2026', '二零二六']]) assert.equal(E.sayNumber(a), b);
+});
+test('繁體同音字、台灣口音', () => {
+  assert.equal(E.level('覺', '决') >= 1, true); assert.equal(E.level('她', '他'), 2);
+  assert.equal(E.level('在', '再'), 2); assert.equal(E.level('是', '四'), 2); assert.equal(E.level('買', '賣'), 1); assert.equal(E.level('手', '客'), 0);
+});
+test('照稿念全文會走到底，且不倒退', () => {
+  const tr = new E.Tracker(tok), r = speak(tr, T.replace('【停頓】', ''));
+  near(tr.pos, tok.length, 0); assert(!r.ev.some(e => e.back));
+  assert(!r.ev.some((e, i) => i && e.pos - r.ev[i - 1].pos > 3));
+});
+test('辨識成同音字仍跟得上', () => {
+  const tr = new E.Tracker(tok); speak(tr, '你有沒有發線月努力的人月容易交慮因為我們總事再跟別人筆較'); near(tr.pos, at('看到別人升遷'));
+});
+test('漏字、口誤、贅字仍跟得上', () => {
+  const tr = new E.Tracker(tok); speak(tr, '你有沒有發現就是越認真的人越容易焦慮因為我們都在跟別人比較'); near(tr.pos, at('看到別人升遷'));
+});
+test('脫稿閒聊時停在原地，回稿後接上', () => {
+  const tr = new E.Tracker(tok); let r = speak(tr, '你有沒有發現越努力的人越容易焦慮'); const p = tr.pos;
+  r = speak(tr, '欸外面好像有垃圾車經過我們先等它一下喔好了', r.heard); assert(tr.pos >= p && tr.pos < at('看到別人升遷'), '不可離開下一句');
+  speak(tr, '因為我們總是在跟別人比較', r.heard); near(tr.pos, at('看到別人升遷'));
+});
+test('跳過一整段會自動追上', () => {
+  const tr = new E.Tracker(tok); const r = speak(tr, '你有沒有發現越努力的人越容易焦慮');
+  speak(tr, '所以今天我要分享三個方法讓你慢慢找回自己的節奏', r.heard); near(tr.pos, at('第一個方法'));
+});
+test('倒回去重念會跟著退回，並切成新的一輪', () => {
+  const tr = new E.Tracker(tok); tr.seek(at('但是，人生'));
+  let r = speak(tr, '但是人生不是一百公尺短跑而是一場馬拉松'); r = speak(tr, '但是人生不是一百公尺短跑', r.heard);
+  const b = r.ev.find(e => e.back); assert(b); near(tr.pos, at('而是一場')); near(b.cut, 19, 2);
+});
+test('重複句型「第N個方法」不會亂跳', () => {
+  const tr = new E.Tracker(tok); tr.seek(at('第一個方法'));
+  let r = speak(tr, '第一個方法每天早上給自己十分鐘什麼都不做'); near(tr.pos, at('第二個方法'), 0);
+  r = speak(tr, '第二個方法', r.heard); near(tr.pos, at('第二個方法') + 5, 0); assert(!r.ev.some(e => e.back));
+});
+test('校對：同音字還原成原稿，真的念錯才標出來', () => {
+  const r = E.review(T, [run(0, at('但是，人生'), '你有沒有發線越認真的人越容易焦慮因為我們總是再跟別人比較看到別人升遷就覺得自己不夠好看到別人出國就覺得自己白活了')]);
+  assert.equal(said(find(r, '發現')), '你有沒有發現，'); assert(find(r, '發現').takes[0].clean);
+  assert.equal(said(find(r, '越努力')), '越認真的人越容易焦慮？'); assert(!find(r, '越努力').takes[0].clean);
+  assert.equal(said(find(r, '升遷')), '看到別人升遷，'); assert.equal(find(r, '第一個').pick, -1);
+});
+test('校對：數字與英文', () => {
+  const r = E.review(T, [run(at('2026'), at('所以今天'), '2026年我想用chat gpt幫我省下百分之三十的時間')]);
+  const l = find(r, 'ChatGPT'); assert.equal(said(l), '我想用 ChatGPT 幫我省下30%的時間。'); assert(l.takes[0].clean);
+});
+test('校對：重念採用最後一次', () => {
+  const a = at('但是，人生');
+  const r = E.review(T, [run(a, a + 19, '但是人生不是一百公里短跑而是一場馬拉松'), run(a, a + 12, '但是人生不是一百公尺短跑')]);
+  const l = find(r, '一百公'); assert.equal(l.takes.length, 2); assert.equal(l.pick, 1); assert(l.takes[1].clean);
+  assert.equal(said(find(r, '馬拉松')), '而是一場馬拉松。');
+});
+test('長稿速度', () => {
+  const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);
+  tr.seek(1500); let t = Date.now(); for (let i = 0; i < 50; i++) tr.feed(h.slice(0, 1500 + i));
+  const per = (Date.now() - t) / 50; t = Date.now(); E.review(big, [run(0, bt.length, big)]);
+  console.log(`    ${bt.length} 字：跟稿 ${per.toFixed(1)}ms／次，校對 ${Date.now() - t}ms`); assert(per < 40);
+});
+console.log(lines.map(l => T.slice(l.s, l.e)).join(' | '));
+console.log(`\n${n} 項全過`);
