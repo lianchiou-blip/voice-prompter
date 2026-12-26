@@ -1,13 +1,27 @@
 /* 瀏覽器語音辨識的包裝：各家手機行為不同，這裡統一成「這一輪目前聽到的全文」。 */
 (function (root) {
   const SR = root.SpeechRecognition || root.webkitSpeechRecognition;
-  // Android 會把同一句越長越多地重複吐出來，後一筆包含前一筆時只留後者
+  // 後一筆的開頭跟前一筆幾乎一樣（只改了幾個字）。開頭兩個字的讀音要相同，才不會把「第一個…」「第二個…」當成同一句
+  function grown(last, t) {
+    if (t.startsWith(last)) return true;
+    const a = [...last.replace(/\s/g, '')], b = [...t.replace(/\s/g, '')], n = a.length, like = root.Engine?.level || ((x, y) => x === y);
+    if (n < 2 || b.length < n - 1 || !like(a[0], b[0]) || (n > 2 && !like(a[1], b[1]))) return false;
+    const max = n < 4 ? 1 : Math.min(8, Math.floor(n * 0.25));
+    let row = b.slice(0, n + max).map((_, j) => j + 1); row.unshift(0);
+    for (let i = 1; i <= n; i++) {
+      const next = [i];
+      for (let j = 1; j < row.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      row = next; if (Math.min(...row) > max) return false;
+    }
+    return Math.min(...row) <= max;
+  }
+  // Android 會把同一句越長越多地重複吐出來，有時還回頭改字：後一筆是前一筆的延續時只留後者
   function join(results) {
     const parts = [];
     for (let i = 0; i < results.length; i++) {
       const t = results[i][0].transcript.trim(), last = parts[parts.length - 1];
       if (!t) continue;
-      if (last && t.startsWith(last)) parts[parts.length - 1] = t; else parts.push(t);
+      if (last && grown(last, t)) parts[parts.length - 1] = t; else parts.push(t);
     }
     return parts.join(' ');
   }

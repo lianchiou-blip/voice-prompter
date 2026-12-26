@@ -125,3 +125,6 @@ fieldset{border:0;margin:0;padding:0}legend{padding:0 0 4px}
 .extra .said{border-left:4px solid var(--red);padding-left:12px}.extra .orig{padding-left:16px}.extra.off .said{color:var(--dim);border-color:var(--dim);text-decoration:line-through}
 #sum:has(button:nth-child(4)){grid-template-columns:repeat(4,minmax(0,1fr))}
 @media(max-width:600px){#sum:has(button:nth-child(4)){grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* 提詞時，提示放在控制列上方，不擋按鈕 */
+#prompter:not([hidden])~#toast{bottom:calc(132px + env(safe-area-inset-bottom));z-index:4}
+@media(max-height:500px) and (orientation:landscape){#prompter:not([hidden])~#toast{bottom:16px;right:120px}}

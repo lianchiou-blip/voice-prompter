@@ -179,7 +179,7 @@
     }
     scan(h, lo, hi, wide) {
       const m = h.length, n = hi - lo, pos = this.pos;
-      let prev = new Array(n + 1).fill(null), best = null;
+      let prev = new Array(n + 1).fill(null), best = null, rival = 0;
       // 連續對不上就放棄這條路徑，免得脫稿時被前文的高分一路帶著漂走
       const alive = (c, cost) => c && c.s > cost && c.s - cost >= c.top - 6;
       for (let i = 1; i <= m; i++) {
@@ -190,13 +190,15 @@
           const d = prev[j - 1], u = prev[j], l = row[j - 1];
           if (L) {
             const g = L > 1 ? 2 : 1.2, ahead = lo + j > pos ? 1 : 0;
-            c = d ? { s: d.s + g, top: Math.max(d.top, d.s + g), r: d.r + 1, m: d.m + 1, a: d.a + ahead, j0: d.j0, i0: d.i0 } : { s: g, top: g, r: 1, m: 1, a: ahead, j0: j - 1, i0: i - 1 };
+            c = d ? { s: d.s + g, top: Math.max(d.top, d.s + g), r: d.r + 1, m: d.m + 1, a: d.a + ahead, o: d.o, j0: d.j0, i0: d.i0 } : { s: g, top: g, r: 1, m: 1, a: ahead, o: 0, j0: j - 1, i0: i - 1 };
           } else if (alive(d, 1.5)) c = { ...d, s: d.s - 1.5, r: 0 };
           if (alive(u, 1) && (!c || u.s - 1 > c.s)) c = { ...u, s: u.s - 1, r: 0 };
           if (alive(l, 1) && (!c || l.s - 1 > c.s)) c = { ...l, s: l.s - 1, r: 0 };
           row[j] = c;
           if (c && L && i >= m - 3) {
             const start = lo + c.j0, end = lo + j, skip = Math.max(0, start - pos);
+            // 剛聽到的這幾個字，跟前面念過的地方有多像（可能是從句首重念）
+            if (end < pos) rival = Math.max(rival, c.s - c.o - (m - i) * 0.6);
             let need = this.f.near, cost = (m - i) * 0.6;
             if (end < pos) { need = this.f.back; cost += 2 + (pos - end) * 0.04; }      // 回頭重念：證據要夠
             else if (skip > 2) { need = this.f.skip + Math.min(skip, 60) * 0.08; cost += skip * 0.06; } // 跳句
@@ -207,11 +209,15 @@
             if (paced) { need = Math.min(need, 4.5); cost = (m - i) * 0.6; }
             else if (far ? c.m < (end < pos ? this.f.back2 : this.f.far) || c.m < span * 0.7 : skip > 2 ? c.m < this.f.hop : end - pos > 2 && c.a < (end - pos) * 0.55) continue;
             const s = c.s - cost;
-            if (c.s >= need && c.m >= 2 && (c.r >= 2 || end - pos <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0, rest: m - i };
+            if (c.s >= need && c.m >= 2 && (c.r >= 2 || end - pos <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0, rest: m - i, raw: c.s - c.o - (m - i) * 0.6 };
           }
         }
+        // 之前就聽到的字得的分數記在 o，等一下只比「剛聽到的字」
+        if (i === m - this.since) for (const c of row) if (c) c.o = c.s;
         prev = row;
       }
+      // 「第一個方法」重念時也很像「第二個方法」：前面念過的地方一樣像或更像，就先不往後跳，等多聽幾個字
+      if (best && best.end - pos > this.since - best.rest + 1 && rival >= best.raw - 0.5) return null;
       return best;
     }
   }
@@ -245,6 +251,39 @@
       else { ops.push({ k: 'del', si: a + j - 1 }); j--; }
     }
     return ops.reverse();
+  }
+
+  // 句子念到一半又從頭念：前面那半句（連同中間的「呃」）不算。回傳要拿掉的 [a,b)
+  function restarts(ops, heard, lines, script) {
+    const list = ops.filter(o => o.hi != null), si = new Map(), out = [], alike = (x, y) => y < heard.length && x >= 0 && level(heard[x].ch, heard[y].ch) >= 2;
+    for (const o of list) if (o.k !== 'ins') si.set(o.hi, o.si);
+    const head = i => si.has(i) && lines.some(l => l.a === si.get(i));
+    // 句首短短幾個字馬上重來（今天、今天天氣…），講稿本來就有重複的不算
+    for (let a = 0; a < heard.length; a++) if (head(a)) for (let n = 6; n >= 2; n--) {
+      let k = 0, um = 0;
+      for (; um <= 2; um++) { if (um && si.has(a + n + um - 1)) { um = 3; break; } for (k = 0; k < n && alike(a + k, a + n + um + k);) k++; if (k === n) break; }
+      if (um > 2) continue;
+      const q = si.get(a); let twice = q + n * 2 <= script.length;
+      for (k = 0; twice && k < n; k++) twice = level(script[q + k].ch, script[q + n + k].ch) >= 2;
+      if (!twice) { out.push({ a, b: a + n + um, z: a + n * 2 + um }); a += n + um; }
+      break;
+    }
+    for (let a = 0; a < heard.length; a++) {
+      if (si.has(a) || out.some(x => a >= x.a && a < x.z)) continue;
+      let b = a; while (b < heard.length && !si.has(b)) b++;
+      const n = b - a;
+      let same = 0; while (same < n && alike(a + same, b + same)) same++;
+      let hit = same >= 2 && same >= n * 0.7 && (same >= 3 || head(b));
+      // 比對時可能配到前一次的前幾個字、後一次的後幾個字，挪回去看是不是同一段重複
+      for (let um = 0; um <= 2 && !hit; um++) {   // um：中間夾幾個「呃」
+        const m = n - um;
+        if (m < 2 || m < um * 2) break;
+        for (let x = a; !hit && x >= a - m; x--) { let k = 0; while (k < m && alike(x + k, x + n + k)) k++; hit = k === m && (m >= 3 || head(x) || head(x + n)); }
+      }
+      if (hit) out.push({ a, b });
+      a = b;
+    }
+    return out;
   }
 
   // 找出「講稿沒有、多說的一整段話」：連續對不上講稿的字超過 7 個。回傳 [{a,b,after,before}]，a/b 是聽到的字的範圍
@@ -288,12 +327,20 @@
       if (!heard.length) return;
       const lo = Math.max(0, run.from - 6), hi = Math.min(script.length, Math.max(run.to, run.from) + 25), said = t => t.map(x => (x.sp ? ' ' : '') + x.ch).join('').trim();
       let ops = align(script, heard, lo, hi);
-      const more = asides(ops, heard, lines, ri > 0);
-      if (more.length) {   // 先拿掉多說的話，剩下的重新比對
-        const left = heard.map((_, i) => i).filter(i => !more.some(x => i >= x.a && i < x.b));
-        ops = left.length ? align(script, left.map(i => heard[i]), lo, hi).map(o => o.hi == null ? o : { ...o, hi: left[o.hi] }) : [];
+      // 依序拿掉：重頭的半句 → 多說的話，每拿掉一批就重新比對。left 是留下的字在 heard 裡的位置
+      let left = heard.map((_, i) => i);
+      const drop = list => {
+        left = left.filter(i => !list.some(x => i >= x.a && i < x.b));
+        ops = left.length ? align(script, left.map(i => heard[i]), lo, hi) : [];
+      };
+      const again = restarts(ops, heard, lines, script);
+      if (again.length) drop(again);
+      const more = asides(ops, left.map(i => heard[i]), lines, ri > 0).map(x => ({ ...x, a: left[x.a], b: left[x.b - 1] + 1 }));
+      if (more.length) {
+        drop(more);
         for (const x of more) extras.push({ run: ri, key: 'x' + run.times[x.a], text: said(heard.slice(x.a, x.b)), t0: run.times[x.a], t1: run.times[x.b - 1], after: x.after, before: x.before, at: x.before ?? (x.after != null ? x.after + 1 : Math.max(0, lines.findIndex(l => l.b > run.from))) });
       }
+      ops = ops.map(o => o.hi == null ? o : { ...o, hi: left[o.hi] });
       const byLine = new Map();
       let li = lines.findIndex(l => l.b > run.from);
       if (li < 0) li = lines.length - 1;

@@ -103,6 +103,22 @@ test('脫稿多說的話單獨列出，不混進講稿，也不會不見', () =>
   assert.equal(r.extras.length, 1); assert.equal(r.extras[0].text, chat); assert(T.slice(r[r.extras[0].at].s).startsWith('第二個方法'));
   assert(r.every(x => x.silent || x.text.includes('%') || x.takes[x.pick].clean));
 });
+test('念一半從句首重念，不會先跳到相似的下一句', () => {
+  for (const feel of ['flexible', 'steady']) for (const [head, half, full] of [['第一個方法', '第一個方法每天早上給', '第一個方法每天早上給自己十分鐘什麼都不做'], ['看到別人升遷', '看到別人升遷就覺得自己', '看到別人升遷就覺得自己不夠好看到別人出國']]) {
+    const tr = new E.Tracker(tok, feel); tr.seek(at(head));
+    const a = speak(tr, half), p = tr.pos, b = speak(tr, full.slice(0, half.length), a.heard);
+    assert(!b.ev.some(e => e.pos > p + 2), `${feel} ${head} 從 ${p} 跳到 ${Math.max(...b.ev.map(e => e.pos))}`);
+  }
+});
+test('句子重新起頭，前半句不會留在字幕裡', () => {
+  const S = '大家好我是小安。\n今天天氣很好我們一起去公園散步吧。\n晚上回家再吃一頓好吃的火鍋。', full = '今天天氣很好我們一起去公園散步吧晚上回家再吃一頓好吃的火鍋';
+  for (let n = 2; n <= 15; n++) for (const um of ['', '呃']) {
+    const h = '大家好我是小安' + full.slice(0, n) + um + full, r = E.review(S, [{ from: 0, to: 99, text: h, times: [...h].map((_, i) => i * 200) }]);
+    { assert.equal(r[1].takes[r[1].pick].read.map(x => x.t).join(''), '今天天氣很好我們一起去公園散步吧。', `${n}${um}`); assert.equal(r.extras.length, 0); }
+  }
+  const h = '大家好我是小安今天天氣很好我們一起去吃飯公園散步吧'; // 真的多說的字還是要留著
+  assert(E.review(S, [{ from: 0, to: 30, text: h, times: [...h].map((_, i) => i * 200) }])[1].takes[0].read.map(x => x.t).join('').includes('吃飯'));
+});
 test('長稿速度', () => {
   const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);
   tr.seek(1500); let t = Date.now(); for (let i = 0; i < 50; i++) tr.feed(h.slice(0, 1500 + i));

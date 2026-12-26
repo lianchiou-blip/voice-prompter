@@ -14,6 +14,14 @@ const ls = {
 const scripts = new Map();
 const KEY = 'tp:s:';
 const keep = s => ls.set('s:' + s.id, s);
+// 存檔前先看別的分頁有沒有改過這篇：講稿文字和念稿紀錄各自以較新的為準，互不覆蓋
+function merge(s, kind) {
+  const d = ls.get('s:' + s.id);
+  if (!d) return;
+  if (kind !== 'text' && (d.textAt || 0) > (s.textAt || 0)) { s.title = d.title; s.text = d.text; s.textAt = d.textAt; }
+  if (kind !== 'session' && (d.sessAt || 0) > (s.sessAt || 0)) { s.session = d.session; s.sessAt = d.sessAt; }
+  if (kind !== 'deleted') s.deleted = d.deleted;
+}
 const newer = s => { const m = s && s.id && scripts.get(s.id); return s && s.id && (!m || (s.updated || 0) > (m.updated || 0)); };
 function readAll() {
   try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith(KEY)) { const s = ls.get(k.slice(3)); if (newer(s)) scripts.set(s.id, s); } } } catch {}
@@ -24,13 +32,20 @@ readAll();
 addEventListener('storage', e => {
   if (!e.key?.startsWith(KEY) || !e.newValue) return;
   const s = ls.get(e.key.slice(3));
-  if (!newer(s) || (cur?.id === s.id && view !== 'library')) return;   // 正在用的那篇不要從底下換掉
+  if (!newer(s)) return;
+  if (cur?.id === s.id && view !== 'library') {   // 正在用的那篇不要從底下換掉
+    if ((s.textAt || 0) <= (cur.textAt || 0)) return;
+    if (view === 'editor') { merge(cur, 'session'); drawEditor(); $('saved').textContent = '已更新成別的分頁改過的內容'; }
+    else toast('這篇在別的分頁改過，離開再進來就會用新版');
+    return;
+  }
   scripts.set(s.id, s); if (view === 'library') drawLibrary();
 });
 let col = null, pushing = Promise.resolve();
 const timers = new Map();
-function save(s, touch = true) {
-  if (touch) s.updated = Date.now();
+function save(s, kind = 'session') {   // kind：這次改的是 text（標題、內容）、session（念稿紀錄）還是 deleted
+  merge(s, kind); s.updated = Date.now();
+  if (kind === 'text') s.textAt = s.updated; else if (kind === 'session') s.sessAt = s.updated;
   scripts.set(s.id, s);
   if (!keep(s)) toast('這台裝置的儲存空間滿了，最新內容可能沒存到');
   if (!col) return;
@@ -174,7 +189,7 @@ function drawLibrary() {
     : [el('p', { textContent: '貼上講稿，或載入 Word、純文字檔。開始念之後，畫面會聽你的聲音自動跟到下一句。' }),
        el('button', { className: 'go', textContent: '用示範講稿試試', onclick: () => go('prompter', create('示範：找回自己的節奏', DEMO)) })])));
 }
-function create(title, text) { const s = { id: uid(), title, text, session: null }; save(s); return s; }
+function create(title, text) { const s = { id: uid(), title, text, session: null }; save(s, 'text'); return s; }
 $('search').oninput = drawLibrary;
 $('new').onclick = () => { go('editor', { id: uid(), title: '', text: '', session: null }); $('title').focus(); };
 $('pick').onclick = () => $('file').click();
@@ -223,17 +238,17 @@ function drawEditor() { $('title').value = cur.title; $('body').value = cur.text
 function tally() { const n = words($('body').value); $('count').textContent = `${n} 字，${mins(n)}`; $('read').disabled = !n; }
 $('title').oninput = $('body').oninput = () => {
   cur.title = $('title').value; cur.text = $('body').value; tally();
-  save(cur); $('saved').textContent = '已儲存';
+  save(cur, 'text'); $('saved').textContent = '已儲存';
 };
 $('read').onclick = () => {
-  if (!cur.title.trim()) { cur.title = cur.text.trim().split('\n')[0].slice(0, 18); save(cur); }
+  if (!cur.title.trim()) { cur.title = cur.text.trim().split('\n')[0].slice(0, 18); save(cur, 'text'); }
   go('prompter');
 };
 $('del').onclick = () => {
   const s = cur;
   if (!scripts.has(s.id)) return go('library');
-  s.deleted = true; save(s); go('library');
-  toast(`已刪除「${s.title || '未命名'}」`, '復原', () => { s.deleted = false; save(s); if (view === 'library') drawLibrary(); });
+  s.deleted = true; save(s, 'deleted'); go('library');
+  toast(`已刪除「${s.title || '未命名'}」`, '復原', () => { s.deleted = false; save(s, 'deleted'); if (view === 'library') drawLibrary(); });
 };
 
 /* ---------- 提詞 ---------- */
@@ -257,7 +272,7 @@ function drawPrompter() {
   const text = cur.text;
   tokens = E.tokenize(text); lines = E.splitLines(text, tokens);
   tracker = new E.Tracker(tokens, prefs.feel);
-  if (ses.pos >= tokens.length - 2) ses.pos = 0;
+  if (ses.pos >= endPos()) ses.pos = 0;
   tracker.seek(ses.pos);
   spans = []; rows = [];
   let para = -1;
@@ -333,6 +348,8 @@ addEventListener('resize', () => view === 'prompter' && applyPrefs());
    tracker.pos 是辨識確認的位置，一次跳好幾個字；vis 是畫面上填色的位置，按你的語速連續前進。
    每一格畫面只改一個字的填色和捲動量，所以手機也順。 */
 let vis = 0, rate = 4.2, heardAt = 0, moveAt = 0, movePos = 0, topY = 0, vel = 0, raf = 0, lastT = 0, filling = null, rowTop = [], spanTop = [], first = [], count = [];
+let lineStart = 0;   // 這次從哪個字開始念：還沒開口前不提早捲
+const EARLY = 1.2;   // 提早幾秒的份量換行
 const LEAD = 2.5;   // 辨識會慢半拍，最多先往前填幾個字
 const calm = matchMedia('(prefers-reduced-motion:reduce)');
 function measure() {
@@ -343,6 +360,11 @@ function measure() {
     first[t] = same ? first[t - 1] : t; count[first[t]] = t - first[t] + 1;
     spanTop[t] = same ? spanTop[t - 1] : rowTop[i] + spans[t].offsetTop;
   } });
+}
+// 念到哪裡算「念完」：最後一句要念過一半。結尾只有「謝謝」兩個字時才不會提早結束
+function endPos() {
+  const l = lines.findLast(x => x.b > x.a);
+  return l ? Math.max(tokens.length - 2, l.a + Math.ceil((l.b - l.a) / 2)) : 0;
 }
 function lineAt(p) {
   const i = lines.findIndex(l => l.b > p + 0.3);
@@ -374,12 +396,19 @@ function mark(force) {
 function progressInfo() {
   const pos = tracker.pos;
   $('track').firstElementChild.style.transform = `scaleX(${pos / Math.max(1, tokens.length)})`;
-  const t = pos >= tokens.length - 1 ? '念完了' : '剩' + mins(tokens.length - pos);
+  const t = pos >= endPos() ? '念完了' : '剩' + mins(tokens.length - pos);
   if ($('left').textContent !== t) $('left').textContent = t;
 }
+// 辨識一定比嘴巴慢，所以捲動看的是「再往前幾個字」：填色照實際辨識，行則提早就位
+let look = 0;
+function ahead() {
+  if (vis < look - 9) look = vis;                                    // 倒回去重念
+  if (listening && vis > lineStart + 0.5 && performance.now() - heardAt < 1500) look = Math.max(look, Math.min(tokens.length - 1, vis + Math.min(7, Math.max(2.5, rate * EARLY))));
+  return Math.max(look, vis);
+}
 const goal = () => {
-  const l = lines[shownLine], t = Math.min(Math.max(Math.floor(vis), l.a), l.b - 1);
-  return Math.max(0, (l.b > l.a ? spanTop[t] : rowTop[shownLine]) - eyeY());
+  const p = ahead(), i = lineAt(p), l = lines[i], t = Math.min(Math.max(Math.floor(p), l.a), l.b - 1);
+  return Math.max(0, (l.b > l.a ? spanTop[t] : rowTop[i]) - eyeY());
 };
 function place(y) {   // 整數部分用捲動、小數部分用位移，慢速移動才不會一格一格跳
   topY = y; const n = Math.round(y);
@@ -388,7 +417,7 @@ function place(y) {   // 整數部分用捲動、小數部分用位移，慢速�
 // 立刻到位（開啟、改字級、轉向時用）；平常換位置用 kick() 讓動畫自己追上
 function paint(force) {
   if (!lines.length) return;
-  if (force) { measure(); vis = tracker.pos; mark(true); progressInfo(); vel = 0; if (Date.now() >= handsOff) { place(goal()); peek(); } return; }
+  if (force) { measure(); vis = tracker.pos; if (!listening) look = lineStart = vis; mark(true); progressInfo(); vel = 0; if (Date.now() >= handsOff) { place(goal()); peek(); } return; }
   progressInfo(); kick();
 }
 function kick() { if (!raf) { lastT = 0; raf = requestAnimationFrame(frame); } }
@@ -400,7 +429,7 @@ function frame(now) {
   if (calm.matches || pos < vis - LEAD - 1) vis = pos;                                   // 倒回去重念：直接退回
   else {
     const talking = listening && performance.now() - heardAt < 700 && pos > 0;
-    const cap = pos >= end - 1 ? end : Math.min(end, talking ? pos + LEAD : Math.max(pos, vis));
+    const cap = pos >= endPos() ? end : Math.min(end, talking ? pos + LEAD : Math.max(pos, vis));
     const speed = vis < pos ? Math.max(rate * 1.15, (pos - vis) * 5) : rate * Math.max(0.15, 1 - (vis - pos) / LEAD);
     vis = Math.min(Math.max(cap, vis), vis + speed * dt);
   }
@@ -482,11 +511,11 @@ function onText(text) {
     if (keepCut >= 0) liveCut = keepCut; else { runToks = moved.slice(0, -keepCut); liveCut = 0; }
     tracker.seen = moved.length;
   }
-  if (hit) { heardAt = performance.now(); cue(false); pace(); if (hit.back) vis = Math.min(vis, tracker.pos); paint(); storeSoon(); }
+  if (hit) { heardAt = performance.now(); cue(false); pace(); if (hit.back) look = lineStart = vis = Math.min(vis, tracker.pos); paint(); storeSoon(); }
   if (tailing) return;
   say(tracker.lost ? '還沒對上講稿。照稿念下一句就會接上，或直接點你要念的那句。' : '');
   clearTimeout(endTimer);
-  if (tracker.pos >= tokens.length - 2) endTimer = setTimeout(() => { if (listening) pause(); }, 1800);
+  if (tracker.pos >= endPos()) endTimer = setTimeout(() => { if (listening) pause(); }, 1800);
 }
 function onCommit() {
   if (!ses) return;
@@ -532,7 +561,7 @@ function play() {
   if (!Listener.ok) return say(WHY.none);
   say(''); $('panel').hidden = true; $('opts').setAttribute('aria-expanded', false); $('toreview').classList.remove('hot');
   tailing && (tailing.ask = false); listener.settle();
-  if (tracker.pos >= tokens.length - 1) jump(0);
+  if (tracker.pos >= endPos()) jump(0);
   // 念完後從頭再來，或隔了 20 分鐘以上才接著念：攝影機應該是新的一段影片，字幕時間要重新從 0 算
   if (!ses.t0) ses.t0 = Date.now();
   else if ((ses.done && tracker.pos < 4) || clock() - (ses.pauses.at(-1)?.a ?? clock()) > 12e5) { (ses.recs ||= [0]).push(clock()); ses.done = false; }
@@ -554,7 +583,7 @@ function pause(ask = true) {
 function onTail() {
   const t = tailing; tailing = null;
   if (!t || !ses) return;
-  const end = tracker.pos >= tokens.length - 2;
+  const end = tracker.pos >= endPos();
   if (end) ses.done = true;
   store();
   if (t.then) return t.then();
@@ -565,7 +594,7 @@ function jump(pos) {
   if (tailing) tailing.ask = false;
   if (listening) listener.flush(); else { listener.settle(); onCommit(); }
   if (ses.t0) stash();
-  tracker.seek(pos); ses.pos = vis = movePos = tracker.pos; moveAt = 0;
+  tracker.seek(pos); ses.pos = vis = look = lineStart = movePos = tracker.pos; moveAt = 0;
   openRun(tracker.pos);
   recenter(); $('heard').textContent = ''; say(''); clearTimeout(endTimer);
   paint();
