@@ -8,7 +8,26 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5" onerror="loadFailed()">
+<script>
+/* 手機網路不穩時，少載到一個檔案整頁就會沒反應：先自動重載一次，還是不行就明講 */
+function loadFailed() {
+  if (window.failed) return; window.failed = true;
+  var again = false;
+  try { again = Date.now() - sessionStorage.getItem('tp:reload') < 60000; if (!again) sessionStorage.setItem('tp:reload', Date.now()); again = again || !sessionStorage.getItem('tp:reload'); } catch (e) { again = true; }
+  if (!again) return setTimeout(function () { location.reload(); }, 600);
+  var show = function () {
+    var d = document.createElement('div'), b = document.createElement('button');
+    d.id = 'loadfail'; d.setAttribute('role', 'alert');
+    d.style.cssText = 'position:fixed;inset:0;z-index:99;display:grid;place-content:center;justify-items:center;gap:20px;padding:24px;background:#111;color:#fff;font-size:20px;line-height:1.6;text-align:center';
+    d.append('網路不穩，頁面沒有載入完整。講稿都還在。');
+    b.textContent = '重新載入'; b.style.cssText = 'min-height:48px;padding:0 28px;border:0;border-radius:12px;background:#ffd54a;color:#111;font:inherit;font-weight:700';
+    b.onclick = function () { location.reload(); };
+    d.append(b); document.body.append(d);
+  };
+  document.body ? show() : addEventListener('DOMContentLoaded', show);
+}
+</script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
@@ -99,9 +118,9 @@
   <div class="grid2"><button id="eagain" class="quiet">再念一次</button><button id="eclose" class="quiet">先不用</button></div>
 </dialog>
 <div id="toast" role="status" hidden></div>
-<script src="pinyin-pro.js"></script>
-<script src="engine.js?v=4"></script>
-<script src="speech.js?v=4"></script>
-<script src="app.js?v=4"></script>
+<script onerror="loadFailed()" src="pinyin-pro.js"></script>
+<script onerror="loadFailed()" src="engine.js?v=5"></script>
+<script onerror="loadFailed()" src="speech.js?v=5"></script>
+<script onerror="loadFailed()" src="app.js?v=5"></script>
 </body>
 </html>

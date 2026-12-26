@@ -123,18 +123,20 @@
 
   const TAIL = 20;
   // near 往前一點、skip 跳句、back 倒回、wide 全文找、lost 幾個字對不上就開始全文找
+  // hop／far：跳到附近／跳到遠處，至少要對上幾個字。脫稿時常會講到稿子裡也有的詞，只對上一個詞不能動
   const FEEL = {
-    steady: { near: 4, skip: 7, back: 10, wide: 14, lost: 10 },
-    flexible: { near: 3.2, skip: 5.4, back: 8, wide: 11, lost: 6 },
+    steady: { near: 4, skip: 7, back: 10, wide: 14, lost: 10, hop: 5, far: 8, back2: 10, tol: 2, slope: 0.12 },
+    flexible: { near: 3.2, skip: 5.4, back: 8, wide: 11, lost: 6, hop: 4, far: 7, back2: 9, tol: 4, slope: 0.25 },
   };
   class Tracker {
-    constructor(tokens, feel) { this.f = FEEL[feel] || FEEL.flexible; this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; }
+    constructor(tokens, feel) { this.f = FEEL[feel] || FEEL.flexible; this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; this.since = 0; }
     get lost() { return this.miss >= 10; }
-    seek(pos) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; }
+    seek(pos) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; this.since = 0; }
     // heard：這一輪到目前為止聽到的 token。回傳 null 或 {pos, back, from, cut}
     feed(heard) {
       const fresh = Math.max(0, heard.length - this.seen);
       this.seen = heard.length;
+      this.since += fresh;      // 離上次對上講稿，又聽到幾個字
       const base = Math.max(0, heard.length - TAIL), h = heard.slice(base);
       if (h.length < 2) return null;
       const pos = this.pos;
@@ -143,6 +145,7 @@
       if (!hit && this.miss + fresh >= this.f.lost && Math.abs(heard.length - this.wideAt) >= 4) { this.wideAt = heard.length; hit = this.scan(h, 0, this.t.length, true); }
       if (!hit) { this.miss += fresh; return null; }
       this.miss = 0;
+      if (hit.end >= pos) this.since = hit.end === pos ? Math.max(this.since, hit.rest) : hit.rest; else this.since = 0;
       if (hit.end === pos) return null;
       const back = hit.end < pos;
       this.pos = hit.end;
@@ -160,8 +163,8 @@
           let c = null;
           const d = prev[j - 1], u = prev[j], l = row[j - 1];
           if (L) {
-            const g = L > 1 ? 2 : 1.2;
-            c = d ? { s: d.s + g, top: Math.max(d.top, d.s + g), r: d.r + 1, m: d.m + 1, j0: d.j0, i0: d.i0 } : { s: g, top: g, r: 1, m: 1, j0: j - 1, i0: i - 1 };
+            const g = L > 1 ? 2 : 1.2, ahead = lo + j > pos ? 1 : 0;
+            c = d ? { s: d.s + g, top: Math.max(d.top, d.s + g), r: d.r + 1, m: d.m + 1, a: d.a + ahead, j0: d.j0, i0: d.i0 } : { s: g, top: g, r: 1, m: 1, a: ahead, j0: j - 1, i0: i - 1 };
           } else if (alive(d, 1.5)) c = { ...d, s: d.s - 1.5, r: 0 };
           if (alive(u, 1) && (!c || u.s - 1 > c.s)) c = { ...u, s: u.s - 1, r: 0 };
           if (alive(l, 1) && (!c || l.s - 1 > c.s)) c = { ...l, s: l.s - 1, r: 0 };
@@ -172,8 +175,13 @@
             if (end < pos) { need = this.f.back; cost += 2 + (pos - end) * 0.04; }      // 回頭重念：證據要夠
             else if (skip > 2) { need = this.f.skip + Math.min(skip, 60) * 0.08; cost += skip * 0.06; } // 跳句
             if (wide) need = this.f.wide;
+            const far = end < pos || skip > 8, span = Math.max(i - c.i0, j - c.j0);
+            // 照稿念但聽不清楚時，聽到的字數和稿子前進的字數差不多，這種跳躍可以放心跟；脫稿不會剛好對上
+            const lead = end - pos, said = this.since - (m - i), paced = !wide && lead > 2 && said <= 40 && Math.abs(lead - said) <= this.f.tol + said * this.f.slope && c.m >= 3 && c.m >= span * 0.6;
+            if (paced) { need = Math.min(need, 4.5); cost = (m - i) * 0.6; }
+            else if (far ? c.m < (end < pos ? this.f.back2 : this.f.far) || c.m < span * 0.7 : skip > 2 ? c.m < this.f.hop : end - pos > 2 && c.a < (end - pos) * 0.55) continue;
             const s = c.s - cost;
-            if (c.s >= need && c.m >= 2 && (c.r >= 2 || end - pos <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0 };
+            if (c.s >= need && c.m >= 2 && (c.r >= 2 || end - pos <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0, rest: m - i };
           }
         }
         prev = row;
@@ -185,17 +193,20 @@
   // 事後逐字比對：heard 整段對到講稿 [a,b)，兩端的講稿可以沒念到
   function align(script, heard, a, b) {
     const m = heard.length, n = b - a, W = n + 1;
+    // 每組字只比一次、做成表，長稿才不會卡住
+    const index = (list, from, len) => { const map = new Map(), ids = new Int32Array(len); for (let i = 0; i < len; i++) { const c = list[from + i].ch; if (!map.has(c)) map.set(c, map.size); ids[i] = map.get(c); } return [ids, [...map.keys()]]; };
+    const [hid, hc] = index(heard, 0, m), [sid, sc] = index(script, a, n), S = sc.length, gain = new Float32Array(hc.length * S), G = [-1.2, 0.8, 2, 2.2];
+    hc.forEach((x, i) => sc.forEach((y, j) => { gain[i * S + j] = G[level(x, y)]; }));
     const dir = new Uint8Array((m + 1) * W);
     let prev = new Float32Array(W), cur = new Float32Array(W);
     for (let i = 1; i <= m; i++) {
-      cur[0] = -i; dir[i * W] = 2;
+      const row = hid[i - 1] * S, o = i * W, del = i === m ? 0 : 1;
+      cur[0] = -i; dir[o] = 2;
       for (let j = 1; j <= n; j++) {
-        const L = level(heard[i - 1].ch, script[a + j - 1].ch);
-        let s = prev[j - 1] + [-1.2, 0.8, 2, 2.2][L], k = 1;
+        let s = prev[j - 1] + gain[row + sid[j - 1]], k = 1;
         if (prev[j] - 1 > s) { s = prev[j] - 1; k = 2; }
-        const del = i === m ? 0 : 1;
         if (cur[j - 1] - del > s) { s = cur[j - 1] - del; k = 3; }
-        cur[j] = s; dir[i * W + j] = k;
+        cur[j] = s; dir[o + j] = k;
       }
       [prev, cur] = [cur, prev];
     }
@@ -279,6 +290,24 @@
     return { read, orig, clean: ![...read, ...orig].some(x => x.k) };
   }
 
-  const api = { tokenize, splitLines, Tracker, review, level, sayNumber };
+  // 講稿改過後，算出舊位置對應的新位置，讓念過的紀錄可以留下來。改掉大半就回傳 null
+  function remap(oldText, newText) {
+    const o = tokenize(oldText), n = tokenize(newText);
+    if (!o.length || !n.length) return null;
+    const to = new Int32Array(o.length + 1).fill(-1);
+    let head = 0, tail = 0, same;
+    while (head < o.length && head < n.length && o[head].ch === n[head].ch) { to[head] = head; head++; }
+    while (tail < o.length - head && tail < n.length - head && o[o.length - 1 - tail].ch === n[n.length - 1 - tail].ch) { tail++; to[o.length - tail] = n.length - tail; }
+    same = head + tail;
+    const mid = o.slice(head, o.length - tail);
+    if (mid.length && n.length - tail > head) for (const p of align(n, mid, head, n.length - tail)) if (p.hi != null && p.k !== 'ins') { to[head + p.hi] = p.si; if (n[p.si].ch === mid[p.hi].ch) same++; }
+    if (same < o.length * 0.4) return null;
+    to[o.length] = n.length;
+    for (let i = o.length - 1; i >= 0; i--) if (to[i] < 0) to[i] = to[i + 1];
+    const a = splitLines(oldText, o), b = splitLines(newText, n), line = a.map(l => b.findIndex(x => x.a === to[l.a] && newText.slice(x.s, x.e).trim() === oldText.slice(l.s, l.e).trim()));
+    return { pos: p => to[Math.max(0, Math.min(o.length, p))], line };
+  }
+
+  const api = { tokenize, splitLines, Tracker, FEEL, review, remap, level, sayNumber };
   if (typeof module === 'object' && module.exports) module.exports = api; else root.Engine = api;
 })(typeof self !== 'undefined' ? self : globalThis);

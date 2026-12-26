@@ -11,7 +11,7 @@
     }
     return parts.join(' ');
   }
-  const GRANT = 20000, QUIET = 12000, CLOSE = 1500;   // 等授權、等回應、等前一個關閉的上限（毫秒）
+  const GRANT = 20000, QUIET = 20000, CLOSE = 1500;   // 等授權、等回應、等前一個關閉的上限（毫秒）
   class Listener {
     // on.text(全文) 一直更新；on.commit() 這一輪定稿；on.state(狀態, 原因)；on.log(文字) 診斷
     constructor(on) { this.on = on; this.want = false; this.rec = null; this.closing = null; this.fails = 0; this.silent = 0; this.pending = null; }
@@ -41,12 +41,12 @@
       let prev = '', began = Date.now();
       const quiet = () => this.watch(QUIET, () => {
         this.on.log('no response');
-        if (++this.silent >= 3) return this.fail('stuck');
-        this.on.state('retry', 'quiet'); this.close();
+        // 已經啟動、只是沒人說話：不算故障，換一個新的辨識器繼續聽
+        this.silent++; this.on.state('retry', 'quiet'); this.close();
       });
       r.lang = this.lang; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
       r.onstart = () => { this.on.log('start'); this.on.state('live'); quiet(); };
-      r.onspeechstart = () => this.on.log('speech');
+      r.onspeechstart = () => { this.on.log('speech'); quiet(); };
       r.onresult = e => {
         this.fails = this.silent = 0; quiet();
         const t = join(e.results);

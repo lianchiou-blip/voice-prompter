@@ -75,11 +75,25 @@ test('校對：重念採用最後一次', () => {
   const l = find(r, '一百公'); assert.equal(l.takes.length, 2); assert.equal(l.pick, 1); assert(l.takes[1].clean);
   assert.equal(said(find(r, '馬拉松')), '而是一場馬拉松。');
 });
+test('脫稿講到稿子裡的詞，不會跳走；回稿馬上接上', () => {
+  for (const feel of ['flexible', 'steady']) for (const c of ['那我自己以前也是工作的時間太長所以身體出了一些問題', '我有一個朋友他每天早上都會去跑步', '其實手機這種東西大家都有然後每個人都覺得自己不夠好', '等一下我講錯了重來一次']) {
+    const tr = new E.Tracker(tok, feel); tr.seek(at('第一個方法'));
+    let r = speak(tr, '第一個方法每天早上給自己十分鐘什麼都不做'); const p = tr.pos;
+    r = speak(tr, c, r.heard); near(tr.pos, p, 4);
+    speak(tr, '第二個方法把手機放在客廳', r.heard); near(tr.pos, at('充電'), 1, c);
+  }
+});
+test('改稿後保留念過的位置與紀錄', () => {
+  const N = T.replace('越努力的人', '越拼命工作的人').replace('馬拉松。', '馬拉松。我想了很久。'), m = E.remap(T, N), nt = E.tokenize(N);
+  const p = m.pos(at('所以今天')); assert.equal(N.slice(nt[p].s, nt[p].s + 4), '所以今天');
+  assert.equal(E.remap(T, '今晚吃什麼好呢，牛肉麵還是滷肉飯？'), null);
+  assert.equal(E.remap(T, T).pos(33), 33);
+});
 test('長稿速度', () => {
   const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);
   tr.seek(1500); let t = Date.now(); for (let i = 0; i < 50; i++) tr.feed(h.slice(0, 1500 + i));
   const per = (Date.now() - t) / 50; t = Date.now(); E.review(big, [run(0, bt.length, big)]);
-  console.log(`    ${bt.length} 字：跟稿 ${per.toFixed(1)}ms／次，校對 ${Date.now() - t}ms`); assert(per < 40);
+  console.log(`    ${bt.length} 字：跟稿 ${per.toFixed(1)}ms／次，校對 ${Date.now() - t}ms`); assert(per < 40); assert(Date.now() - t < 900);
 });
 console.log(lines.map(l => T.slice(l.s, l.e)).join(' | '));
 console.log(`\n${n} 項全過`);

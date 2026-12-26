@@ -10,13 +10,29 @@ const ls = {
   get(k, d) { try { return JSON.parse(localStorage.getItem('tp:' + k)) ?? d; } catch { return d; } },
   set(k, v) { try { localStorage.setItem('tp:' + k, JSON.stringify(v)); return true; } catch { return false; } },
 };
-const scripts = new Map(Object.entries(ls.get('scripts', {})));
+// 每篇講稿各存一份（tp:s:編號），開好幾個分頁也不會互相蓋掉
+const scripts = new Map();
+const KEY = 'tp:s:';
+const keep = s => ls.set('s:' + s.id, s);
+const newer = s => { const m = s && s.id && scripts.get(s.id); return s && s.id && (!m || (s.updated || 0) > (m.updated || 0)); };
+function readAll() {
+  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith(KEY)) { const s = ls.get(k.slice(3)); if (newer(s)) scripts.set(s.id, s); } } } catch {}
+  const old = ls.get('scripts');   // 舊版把全部存成一包：搬過來，全部搬成功才刪掉
+  if (old) { let ok = true; for (const s of Object.values(old)) if (newer(s)) { scripts.set(s.id, s); ok = keep(s) && ok; } if (ok) try { localStorage.removeItem('tp:scripts'); } catch {} }
+}
+readAll();
+addEventListener('storage', e => {
+  if (!e.key?.startsWith(KEY) || !e.newValue) return;
+  const s = ls.get(e.key.slice(3));
+  if (!newer(s) || (cur?.id === s.id && view !== 'library')) return;   // 正在用的那篇不要從底下換掉
+  scripts.set(s.id, s); if (view === 'library') drawLibrary();
+});
 let col = null, pushing = Promise.resolve();
 const timers = new Map();
 function save(s, touch = true) {
   if (touch) s.updated = Date.now();
   scripts.set(s.id, s);
-  if (!ls.set('scripts', Object.fromEntries(scripts))) toast('這台裝置的儲存空間滿了，最新內容可能沒存到');
+  if (!keep(s)) toast('這台裝置的儲存空間滿了，最新內容可能沒存到');
   if (!col) return;
   clearTimeout(timers.get(s.id));
   timers.set(s.id, setTimeout(() => push(s.id), 1200));
@@ -59,7 +75,7 @@ async function connect() {
         for (const s of scripts.values()) if (!seen.has(s.id) || s.updated > remote.get(s.id)) push(s.id);
         syncNote('已同步到你的其他裝置');
       }
-      if (changed) { ls.set('scripts', Object.fromEntries(scripts)); if (view === 'library') drawLibrary(); }
+      if (changed) { scripts.forEach(keep); if (view === 'library') drawLibrary(); }
     }, () => syncNote('目前無法同步，內容存在這台裝置'));
   } catch { syncNote('目前無法同步，內容存在這台裝置'); }
 }
@@ -69,12 +85,22 @@ let view = '', cur = null;
 function go(v, s = cur) {
   if (view === 'prompter' && v !== 'prompter') leavePrompter();
   view = v; cur = s;
+  if (s?.session && s.session.src !== s.text) adapt(s);
   for (const id of ['library', 'editor', 'prompter', 'review']) $(id).hidden = id !== v;
-  ls.set('view', { v, id: s?.id, at: Date.now() });
+  try { sessionStorage.setItem('tp:view', JSON.stringify({ v, id: s?.id, at: Date.now() })); } catch {}   // 每個分頁各記各的
   scrollTo(0, 0);
   ({ library: drawLibrary, editor: drawEditor, prompter: drawPrompter, review: drawReview })[v]();
 }
 document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
+// 講稿改過後，把念過的位置、紀錄、改字搬到新版
+function adapt(s) {
+  const o = s.session, map = E.remap(o.src, s.text);
+  if (!map) return;
+  const move = (from, to = {}) => { for (const k in from || {}) if (map.line[k] >= 0) to[map.line[k]] = from[k]; return to; };
+  o.edits = move(o.edits); o.picks = move(o.picks);
+  for (const r of o.runs) { r.from = map.pos(r.from); r.to = map.pos(r.to); }
+  o.pos = map.pos(o.pos); o.src = s.text; save(s);
+}
 let toastTimer;
 function toast(text, label, act) {
   $('toast').replaceChildren(el('span', { textContent: text }), ...(label ? [el('button', { textContent: label, onclick() { $('toast').hidden = true; act(); } })] : []));
@@ -197,6 +223,7 @@ function wordStarts(str, off) {
 }
 function drawPrompter() {
   if (!ses || cur.session !== ses || ses.src !== cur.text) {
+    if (cur.session?.t0 && cur.session.src !== cur.text) { const s = cur, old = s.session; toast('講稿改了大半，會從頭開始記錄', '保留舊版', () => { const c = create((s.title || '未命名') + '（舊版）', old.src); c.session = old; save(c); }); }
     if (cur.session?.src !== cur.text || !cur.session) cur.session = { src: cur.text, t0: 0, pos: 0, runs: [], pauses: [], edits: {}, picks: {} };
     ses = cur.session;
   }
@@ -236,7 +263,7 @@ function drawPrompter() {
     return d;
   }));
   shownPos = -1; shownLine = -1; filling = null; measure();
-  openRun(tracker.pos); say('');
+  resume(tracker.pos); say('');
   $('heard').textContent = '';
   applyPrefs(); setMic('idle');
   document.fonts?.ready.then(() => view === 'prompter' && paint(true));
@@ -381,6 +408,13 @@ function openRun(from) {
   ses.runs = ses.runs.filter(r => r.text);
   ses.runs.push({ from, to: from, text: '', times: [] });
 }
+// 從上次停的地方接著念，就續寫同一輪，半句話才不會被拆開
+function resume(pos) {
+  const r = ses.runs[ses.runs.length - 1], toks = r?.text && pos > 0 && r.to === pos ? E.tokenize(r.text, false) : null;
+  if (!toks || toks.length !== r.times.length) return openRun(pos);
+  toks.forEach((t, i) => t.t = r.times[i]);
+  runToks = toks; live = []; liveCut = 0; liveTimes = [];
+}
 function stash() {
   const r = ses.runs[ses.runs.length - 1], all = runToks.concat(live.slice(liveCut));
   r.text = all.map(t => (t.sp ? ' ' : '') + t.ch).join('');
@@ -445,7 +479,7 @@ const listener = new Listener({
   text: onText, commit: onCommit,
   state(s, why) {
     if (s === 'live') { setMic('live'); awake(true); if (fresh) { fresh = false; cue(true); } if ($('msg').textContent === ASK) say(''); }
-    else if (s === 'retry') say(why === 'quiet' ? '還沒聽到你的聲音，正在重新啟動辨識…' : '網路不穩，正在重新連線…');
+    else if (s === 'retry') say(why === 'quiet' ? '我在聽，準備好就開始念。' : '網路不穩，正在重新連線…');
     else if (listening) { pause(); if (why) say(WHY[why] || WHY.network); }
   },
 });
@@ -516,7 +550,11 @@ addEventListener('pagehide', () => view === 'prompter' && store());
 /* ---------- 校對 ---------- */
 let fresh = false;
 let result = [], only = null, editing = -1;
-function compute() { result = E.review(ses.src, ses.runs.filter(r => r.text)); ses.edits ||= {}; ses.picks ||= {}; }
+let computed = '';
+function compute() {
+  const key = cur.id + ses.t0 + ses.src + ses.runs.map(r => r.from + ':' + r.to + r.text).join('|');
+  if (key !== computed) { result = E.review(ses.src, ses.runs.filter(r => r.text)); computed = key; }
+  ses.edits ||= {}; ses.picks ||= {}; }
 /* 念完：問要不要輸出文字講稿 */
 let which = 'said';
 function askExport() {
@@ -586,7 +624,6 @@ function drawLines() {
   if (!$('lines').children.length) $('lines').append(el('li', {}, el('p', { textContent: '這裡沒有句子要處理。' })));
 }
 function goAt(pos) {
-  if (cur.session.src !== cur.text) { toast('講稿改過了，會從新的版本重新開始'); return go('prompter'); }
   ses.pos = pos; go('prompter');
 }
 $('more').onclick = () => go('prompter');
@@ -625,7 +662,9 @@ $('savesrt').onclick = async () => {
 /* ---------- 啟動 ---------- */
 applyPrefs();
 { // 允許麥克風時頁面會重新載入，所以要回到剛剛的畫面
-  const v = ls.get('view', {}), s = scripts.get(v.id);
+  let v = {};
+  try { v = JSON.parse(sessionStorage.getItem('tp:view')) || {}; } catch {}
+  const s = scripts.get(v.id);
   if (s && !s.deleted && v.v !== 'library' && Date.now() - v.at < 6e5) go(v.v, s); else go('library', null);
 }
 connect();
