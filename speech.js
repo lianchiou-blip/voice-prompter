@@ -16,14 +16,29 @@
     return Math.min(...row) <= max;
   }
   // Android 會把同一句越長越多地重複吐出來，有時還回頭改字：後一筆是前一筆的延續時只留後者
-  function join(results) {
+  // 排比句（你是怎麼開始的／你是怎麼堅持的）念完時長得也像「改了幾個字」，但它是從頭一個字一個字長出來的。
+  // 所以前一筆定稿後才冒出來、一開始並不像的，就記在 mem.own：它是新的一句，之後再像也不能蓋掉前一句
+  function join(results, mem, gap = 0) {
     const parts = [];
+    let done = false, sure = false;
     for (let i = 0; i < results.length; i++) {
       const t = results[i][0].transcript.trim(), last = parts[parts.length - 1];
-      if (!t) continue;
-      if (last && grown(last, t)) parts[parts.length - 1] = t; else parts.push(t);
+      if (t) {
+        const more = last && grown(last, t);
+        if (last && done && (!more || (i >= mem.seen && gap > 600 && sure && !t.startsWith(last)))) mem.own.add(i);
+        if (more && !mem.own.has(i)) parts[parts.length - 1] = t; else parts.push(t);
+        done = results[i].isFinal; sure = results[i][0].confidence > 0;
+      }
     }
+    mem.seen = results.length;
     return parts.join(' ');
+  }
+  // 停頓後送來的文字，開頭跟剛才那段對不上一半：是清空重來，不是改字
+  function wiped(prev, t) {
+    const like = root.Engine?.level || ((x, y) => x === y), a = [...prev.replace(/\s/g, '')].slice(0, 24), b = [...t.replace(/\s/g, '')].slice(0, 36);
+    let row = new Array(b.length + 1).fill(0);
+    for (const x of a) { const next = [0]; for (let j = 1; j <= b.length; j++) next[j] = Math.max(row[j], next[j - 1], row[j - 1] + (like(x, b[j - 1]) ? 1 : 0)); row = next; }
+    return row[b.length] < a.length * 0.6;
   }
   const GRANT = 20000, QUIET = 20000, CLOSE = 1500, TAIL = 1200, RETRY = 60000;   // 等授權、等回應、等前一個關閉、等最後幾個字、斷線重試的上限（毫秒）
   class Listener {
@@ -75,7 +90,7 @@
     watch(ms, act) { clearTimeout(this.dog); this.dog = setTimeout(act, ms); }
     open() {
       const r = this.rec = new SR();
-      let prev = '', began = Date.now();
+      let prev = '', began = Date.now(), at = 0, mem = { own: new Set(), seen: 0 };
       const quiet = () => this.watch(QUIET, () => {
         this.on.log('no response');
         // 已經啟動、只是沒人說話：不算故障，換一個新的辨識器繼續聽
@@ -86,9 +101,10 @@
       r.onspeechstart = () => { this.on.log('speech'); quiet(); };
       r.onresult = e => {
         this.fails = this.silent = this.badAt = 0; if (this.rec === r) quiet();
-        const t = join(e.results);
-        // iOS 停頓後會把文字清空重來：先把前一段定稿
-        if (prev.length > 6 && t.length < prev.length * 0.5) { this.emit(); this.on.commit(); }
+        const now = Date.now(), gap = now - at; at = now;
+        let t = join(e.results, mem, gap);
+        // iOS 停頓後會把文字清空重來：先把前一段定稿。短句（第一，早睡）清空後長度差不多，要看內容
+        if (t && ((prev.length > 6 && t.length < prev.length * 0.5) || (prev && gap > 500 && wiped(prev, t)))) { this.emit(); this.on.commit(); mem = { own: new Set(), seen: 0 }; t = join(e.results, mem); }
         prev = t; this.pending = t;
         if (!this.beat) this.beat = setTimeout(() => this.emit(), 70);
       };
@@ -114,5 +130,6 @@
       try { r.start(); } catch (e) { this.on.log('throw ' + e.name); clearTimeout(this.dog); this.rec = null; if (++this.fails < 6) this.later(500); else this.fail('network'); }
     }
   }
+  Listener.join = join; Listener.wiped = wiped;   // 給 test.js 用
   root.Listener = Listener;
 })(self);

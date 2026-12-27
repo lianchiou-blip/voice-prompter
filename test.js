@@ -129,7 +129,8 @@ function live(S, said, step = 3) {
     to = Math.max(to, tr.pos);
   }
   put(h); const r = E.review(S, runs);
-  return { bad: r.filter(l => !l.silent && !l.takes[l.pick]?.clean).map(l => l.text), extras: r.extras.map(x => x.text) };
+  const on = x => !x.off && [x.after, x.before].some(i => i != null && r[i].takes[r[i].pick]?.run === x.run);
+  return { bad: r.filter(l => !l.silent && !l.takes[l.pick]?.clean).map(l => l.text), extras: r.extras.map(x => x.text), kept: r.extras.filter(on).map(x => x.text) };
 }
 const PHONE = '後來我發現，問題不是時間不夠。\n而是注意力一直被打斷。\n第一個方法，把手機放在另一個房間。\n你會發現，工作變得輕鬆很多。\n第二個方法，把最重要的事情放在早上做。';
 test('重念時前一句不會掉字', () => {
@@ -142,6 +143,25 @@ test('重念時前一句不會掉字', () => {
 test('脫稿的話裡有下一句開頭的字，不會把那個字吃掉', () => {
   const L = PHONE.replace(/[^\u4e00-\u9fff\n]/g, '').split('\n'), r = live(PHONE, L.slice(0, 3).join('') + '對了我跟你們說我昨天真的忘記把手機放外面' + L.slice(3).join(''));
   assert.deepEqual(r.bad, []); assert.deepEqual(r.extras, ['對了我跟你們說我昨天真的忘記把手機放外面']);
+});
+test('說「講錯了重來」再重念：那句話不進字幕，真的脫稿要留著', () => {
+  const L = PHONE.replace(/[^\u4e00-\u9fff\n]/g, '').split('\n');
+  for (const w of ['等一下我講錯了重來一次', '不好意思再一次', '欸不對', '等一下重來']) for (let k = 1; k < L.length; k++) for (const n of [2, 4, 99]) {
+    const r = live(PHONE, L.slice(0, k).join('') + L[k].slice(0, n) + w + L.slice(k).join(''));
+    assert.deepEqual(r.bad, [], `${w} 第 ${k} 句念 ${n} 字`); assert.deepEqual(r.kept, [], `${w} 第 ${k} 句念 ${n} 字`);
+  }
+  const chat = '不好意思我先喝口水再跟大家說', r = live(PHONE, L.slice(0, 2).join('') + chat + L.slice(2).join(''));
+  assert.deepEqual(r.bad, []); assert.deepEqual(r.kept, [chat]);
+  const own = '我想說的不對的事情有很多。\n等一下我們一起來看。', o = own.replace(/[^\u4e00-\u9fff]/g, '');
+  assert.deepEqual(live(own, o), { bad: [], extras: [], kept: [] });      // 講稿本來就有這些字
+});
+test('停頓後的下一句，不會蓋掉前一句', () => {
+  globalThis.self = globalThis; globalThis.Engine = E; require('./speech.js');
+  const S = globalThis.Listener, C = t => [t, 1, 0.9], A = '很多人問我你是怎麼開始的', B = '很多人問我你是怎麼堅持的', res = l => l.map(([t, f, c]) => Object.assign([{ transcript: t, confidence: c }], { isFinal: !!f }));
+  const go = steps => { const mem = { own: new Set(), seen: 0 }; let t; for (const s of steps) t = S.join(res(s), mem, 100); return t; };
+  assert.equal(go([[[A]], [C(A)], [C(A), ['很多人']], [C(A), [B.slice(0, 11)]], [C(A), C(B)]]), A + ' ' + B);
+  assert.equal(go([[C('今天天器')], [C('今天天器'), C('今天天氣很好')], [C('今天天器'), C('今天天氣很好'), C('今天天氣很好我們')]]), '今天天氣很好我們');   // Android 越吐越長
+  assert(S.wiped('第一早睡', '第二')); assert(S.wiped('很簡單', '可')); assert(!S.wiped('第一早睡', '第一早睡第二')); assert(!S.wiped('地義早睡', '第一早睡喝水'));
 });
 test('長稿速度', () => {
   const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);

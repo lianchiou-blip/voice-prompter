@@ -312,14 +312,14 @@ function drawPrompter() {
 }
 function applyPrefs() {
   const p = $('prompter');
-  p.style.setProperty('--fs', prefs.size + 'px');
+  p.style.setProperty('--fs', fontPx() + 'px');
   p.style.setProperty('--cols', prefs.width);
   p.dataset.pal = prefs.pal;
   p.classList.toggle('mirror', prefs.mirror);
   document.querySelectorAll('[data-size]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.size === prefs.size));
   document.querySelectorAll('[data-feel]').forEach(b => b.setAttribute('aria-pressed', b.dataset.feel === prefs.feel));
   document.querySelectorAll('[data-pal]').forEach(b => b.tagName === 'BUTTON' && b.setAttribute('aria-pressed', b.dataset.pal === prefs.pal));
-  $('smaller').disabled = prefs.size <= SIZES[0]; $('bigger').disabled = prefs.size >= SIZES.at(-1);
+  $('smaller').disabled = fontPx() <= SIZES[0]; $('bigger').disabled = fontPx() >= Math.min(roomPx(), SIZES.at(-1)); $('size').max = Math.min(roomPx(), SIZES.at(-1));
   $('heard').style.visibility = prefs.showheard ? '' : 'hidden';
   for (const k of ['size', 'eye', 'lag', 'lang', 'width']) $(k).value = prefs[k];
   for (const k of ['mirror', 'showheard', 'nopunct', 'nopause']) $(k).checked = prefs[k];
@@ -339,14 +339,23 @@ for (const k of ['size', 'eye', 'lag', 'width', 'lang', 'mirror', 'showheard', '
   if (k === 'lang' && listening) { listener.lang = prefs.lang; listener.flush(); }
 });
 // A−／A+：念到一半也能按。只換大小，正在念的字留在箭頭旁邊，不重新捲
+// 字再大，一行至少要放得下三個字、直的至少看得到兩三行，不然正在念的那行會被擠出畫面
+const roomPx = () => Math.max(56, Math.floor(Math.min((innerWidth - 44) / 3.1, innerHeight / 4.4)));
+const fontPx = () => Math.min(prefs.size, roomPx());
 const SIZES = [28, 32, 36, 40, 44, 48, 56, 64, 72, 80, 92, 104, 120, 140];
 function resize(d) {
-  const v = d > 0 ? SIZES.find(x => x > prefs.size) : SIZES.findLast(x => x < prefs.size);
-  if (!v) return;
+  const now = fontPx(), v = d > 0 ? SIZES.find(x => x > now) : SIZES.findLast(x => x < now);
+  if (!v || (d > 0 && now >= roomPx())) return;
+  inPlace(() => setPref('size', v));
+}
+// 重新排版，但正在聽的時候留在原本念到的地方，不重新捲
+function inPlace(f) {
   const keep = [vis, visV, run, runV], live = listening;
-  setPref('size', v);
+  f();
   if (live) { [vis, visV, run, runV] = keep; mark(true); place(pathAt(run)); point(0); kick(); }
 }
+// 字型不擋畫面，可能在提詞途中才載好：字寬會變，要重量一次
+document.fonts?.addEventListener?.('loadingdone', () => { if (view === 'prompter' && lines.length) { const at = handsOff; inPlace(() => paint(true)); handsOff = at; } });
 $('smaller').onclick = () => resize(-1);
 $('bigger').onclick = () => resize(1);
 $('zoom').onmousedown = e => e.preventDefault();   // 不搶焦點，空白鍵仍然是開始／暫停
@@ -432,7 +441,7 @@ function guess(quiet) {
    path[t]：念到第 t 個字時該捲到哪裡（同一行念到一半，就捲了半行），前後幾個字平均過，長短行之間速度才不會忽快忽慢。
    run：捲動目前走到第幾個字，平滑地跟著 vis。
    slip：跳句、倒回時和新位置的距離，平滑收到 0。 */
-let path = [0], rowH = 60, run = 0, runV = 0, slip = 0, slipV = 0, pull = 4.5, arrowRow = 0, hop = 0, arrowY = 0, spanH = 0;
+let path = [0], rowH = 60, run = 0, runV = 0, slip = 0, slipV = 0, pull = 4.5, arrowRow = 0, hop = 0, arrowY = 0, spanH = 0, tight = 1;
 function chart() {
   const n = tokens.length, y = new Float64Array(n + 1), R = 5;
   rowH = parseFloat(getComputedStyle($('roll')).lineHeight) || 60; spanH = spans[0]?.offsetHeight || rowH;
@@ -445,6 +454,9 @@ function chart() {
     a = b;
   }
   y[n] = n ? spanTop[n - 1] : 0;
+  // 字很大時一行只有兩三個字，慢個幾個字就差好幾行：一行字越少，捲動要跟得越緊
+  let k = 1; for (let t = 1; t < n; t++) if (spanTop[t] !== spanTop[t - 1]) k++;
+  tight = Math.min(3, Math.max(1, 5 * k / Math.max(1, n)));
   path = Array.from(y, (_, t) => { let sum = 0; for (let k = -R; k <= R; k++) sum += y[Math.min(n, Math.max(0, t + k))]; return Math.max(0, sum / (2 * R + 1) - rowH / 2 - eyeY()); });
 }
 function pathAt(p) { const t = Math.min(path.length - 1, Math.max(0, p)), i = Math.floor(t); return path[i] + ((path[i + 1] ?? path[i]) - path[i]) * (t - i); }
@@ -452,8 +464,8 @@ function pathAt(p) { const t = Math.min(path.length - 1, Math.max(0, p)), i = Ma
 function anchor(v = 0) { run = vis; runV = 0; slip = topY - pathAt(run); slipV = v; pull = Math.abs(slip) > rowH * 5 ? 6 : 4; }
 function glide(dt) {
   if (Math.abs(vis - run) > 14) anchor(vel);                                           // 倒回或跳到遠處
-  const want = Math.max(-4, Math.min(rateS * 2, Math.min(visV, rateS) * 0.8 + (vis - run) * 1.1));
-  runV += (want - runV) * (1 - Math.exp(-dt / 0.6));
+  const want = Math.max(-4, Math.min(rateS * 2, Math.min(visV, rateS) * 0.8 + (vis - run) * 1.1 * tight));
+  runV += (want - runV) * (1 - Math.exp(-dt * tight / 0.6));
   run = Math.min(tokens.length, Math.max(0, run + runV * dt));
   const w = pull; slipV += (-w * w * slip - 2 * w * slipV) * dt; slip += slipV * dt;
   if (Math.abs(slip) < 0.3 && Math.abs(slipV) < 3) slip = slipV = 0;
@@ -472,7 +484,7 @@ function point(dt) {
   if (spanTop[t] !== spanTop[arrowRow]) { hop = dt ? hop + spanTop[arrowRow] - spanTop[t] : 0; if (Math.abs(hop) > rowH * 3) hop = 0; }
   arrowRow = t; hop *= dt ? Math.exp(-dt / 0.06) : 0; if (Math.abs(hop) < 0.3) hop = 0;
   arrowY = spanTop[t] - topY + hop;
-  const g = $('guide').style, h = prefs.size * 1.65, y = arrowY + (spanH - h) / 2;
+  const g = $('guide').style, h = fontPx() * 1.65, y = arrowY + (spanH - h) / 2;
   g.transform = `translateY(${y.toFixed(1)}px)`; g.opacity = y > $('stage').clientHeight - h * 0.6 ? 0 : 1;
 }
 // 立刻到位（開啟、改字級、轉向時用）；平常換位置用 kick() 讓動畫自己追上
@@ -611,7 +623,7 @@ const listener = new Listener({
   log: note,
   text: onText, commit: onCommit, done: onTail,
   state(s, why) {
-    if (s === 'live') { setMic('live'); awake(true); if (fresh) { fresh = false; cue(true); } if ($('msg').textContent === ASK) say(''); }
+    if (s === 'live') { if (unheard()) { zero(); lastText = 0; } else if (newRec && ses.recs) ses.recs[ses.recs.length - 1] = clock(); newRec = false; ses.live = true; setMic('live'); awake(true); if (fresh) { fresh = false; cue(true); } if ($('msg').textContent === ASK) say(''); }
     else if (s === 'steady') { if ($('msg').textContent === OFFLINE) say(''); }
     else if (s === 'retry') say(why === 'quiet' ? '我在聽，準備好就開始念。' : OFFLINE);
     else if (listening) { pause(); if (why) say(WHY[why] || WHY.network); }
@@ -621,17 +633,21 @@ function say(t) { if ($('msg').textContent !== t) $('msg').textContent = t; $('m
 function setMic(s) {
   $('prompter').classList.toggle('live', s === 'live');
   $('mic').querySelector('use').setAttribute('href', s === 'live' ? '#i-pause' : '#i-mic');
-  $('mic').lastElementChild.textContent = s === 'live' ? '暫停' : s === 'wait' ? '準備中' : ses?.t0 ? '繼續' : '開始';
+  $('mic').lastElementChild.textContent = s === 'live' ? '暫停' : s === 'wait' ? '準備中' : ses && !unheard() ? '繼續' : '開始';
 }
 async function awake(on) { try { if (on && wake) return; if (on) wake = await navigator.wakeLock.request('screen'); else { await wake?.release(); wake = null; } } catch {} }
+// 還沒有真正聽到過（第一次按開始、麥克風被擋）：字幕時間要等開始聽才起算
+const unheard = () => !ses.t0 || (!ses.live && !ses.runs.some(r => r.text));
+let newRec = false;
+function zero() { ses.t0 = Date.now(); ses.pauses = []; delete ses.recs; }
 function play() {
   if (!Listener.ok) return say(WHY.none);
   say(''); $('panel').hidden = true; $('opts').setAttribute('aria-expanded', false); $('toreview').classList.remove('hot');
   tailing && (tailing.ask = false); listener.settle();
   if (tracker.pos >= endPos()) jump(0);
   // 念完後從頭再來，或隔了 20 分鐘以上才接著念：攝影機應該是新的一段影片，字幕時間要重新從 0 算
-  if (!ses.t0) ses.t0 = Date.now();
-  else if ((ses.done && tracker.pos < 4) || clock() - (ses.pauses.at(-1)?.a ?? clock()) > 12e5) { (ses.recs ||= [0]).push(clock()); ses.done = false; }
+  if (unheard()) zero();
+  else if ((ses.done && tracker.pos < 4) || clock() - (ses.pauses.at(-1)?.a ?? clock()) > 12e5) { (ses.recs ||= [0]).push(clock()); ses.done = false; newRec = true; }
   const p = ses.pauses[ses.pauses.length - 1];
   if (p && p.b == null) p.b = clock();
   lastText = clock(); listening = true; heardAt = 0; recenter();
@@ -678,7 +694,7 @@ function leavePrompter() { finishNow(); onCommit(); $('back').hidden = true; sto
 $('mic').onclick = () => listening ? pause() : play();
 $('redo').onclick = redo;
 $('exit').onclick = () => go('library');
-$('toreview').onclick = () => { if (!ses.t0) return say('還沒有念過的內容。按「開始」念一段，再回來校對。'); if (listening) pause(false); if (tailing) tailing.then = () => go('review'); else go('review'); };
+$('toreview').onclick = () => { if (!ses.runs.some(r => r.text) && !runToks.length && !live.length) return say('還沒有念過的內容。按「開始」念一段，再回來校對。'); if (listening) pause(false); if (tailing) tailing.then = () => go('review'); else go('review'); };
 $('opts').onclick = () => { const h = $('panel').hidden = !$('panel').hidden; $('opts').setAttribute('aria-expanded', !h); };
 $('restart').onclick = () => {
   finishNow(); const old = cur.session, s = cur;
@@ -748,7 +764,7 @@ const final = i => ses.edits[i] ?? (pickOf(i) ? plain(pickOf(i).read) : '');
 const differs = i => !pickOf(i)?.clean;
 // 講稿外多說的話：前後句採用的是同一次念的就留著；後來重念蓋掉的（例如「等一下我講錯了」）預設不放
 const extraOf = x => ses.extra[x.key] || {};
-const kept = x => extraOf(x).on ?? [x.after, x.before].some(i => i != null && pickOf(i)?.run === x.run);
+const kept = x => extraOf(x).on ?? (!x.off && [x.after, x.before].some(i => i != null && pickOf(i)?.run === x.run));
 const extraText = x => extraOf(x).text ?? x.text;
 // 依講稿順序，把每一句和多說的話排在一起
 function flow() {

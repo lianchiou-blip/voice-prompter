@@ -359,10 +359,68 @@
     return out;
   }
 
+  // 「等一下我講錯了，重來一次」這類話。講稿裡本來就有的不算，由呼叫的地方判斷
+  const OOPS = /[重從]來一[次遍]|重來|重[新講說念唸錄拍](?:一[次遍])?|再[來念唸講說錄]?一[次遍]|[講說念唸]錯|錯了|不對|等一?下|等等|抱歉|不好意思|對不起|卡住|(?<![a-z])ng(?![a-z])|sorry/gi;
+  function oops(heard) {
+    const at = [], out = []; let str = '';
+    heard.forEach((t, i) => { for (const c of t.ch) { at.push(i); str += c; } });
+    for (const m of str.matchAll(OOPS)) {
+      const a = at[m.index], b = at[m.index + m[0].length - 1] + 1, q = out[out.length - 1];
+      if (q && a - q.b <= 6) q.b = b; else out.push({ a, b });
+    }
+    return out;
+  }
+  // 同一輪裡「念一半或念完 → 講錯了重來 → 從頭念」：在重念的地方切成兩輪，中間那句話另外列出、預設不放字幕
+  function retakes(script, lines, runs) {
+    const out = [], said = [], part = (heard, run, a, b) => ({ text: heard.slice(a, b).map(t => (t.sp ? ' ' : '') + t.ch).join('').trim(), times: run.times.slice(a, b) });
+    // 跟稿時已經切開，但「重來一次」有幾個字留在後面那輪的開頭：還給前一輪
+    const list = [];
+    for (let run of runs) {
+      const prev = list[list.length - 1], head = prev ? tokenize(run.text, false) : [], tail = prev ? tokenize(prev.text, false).slice(-12) : [];
+      const m = prev && oops(tail.concat(head.slice(0, 14))).find(x => x.b > tail.length), n = m ? m.b - tail.length : 0;
+      if (n && n < head.length) {
+        const si = align(script, head, Math.max(0, run.from - 6), Math.min(script.length, Math.max(run.to, run.from) + 25)).filter(o => o.k === 'ok' && o.hi < n).length;
+        if (si <= n * 0.5) { const p = part(head, run, 0, n); list[list.length - 1] = { ...prev, text: prev.text + p.text, times: prev.times.concat(p.times) }; run = { ...run, ...part(head, run, n, head.length) }; }
+      }
+      list.push(run);
+    }
+    for (let run of list) for (let guard = 0; ; guard++) {
+      const heard = tokenize(run.text, false), marks = guard < 60 ? oops(heard) : [];
+      let hit = null;
+      if (marks.length) {
+        const ok = new Map();
+        for (const o of align(script, heard, Math.max(0, run.from - 6), Math.min(script.length, Math.max(run.to, run.from) + 25))) if (o.k === 'ok') ok.set(o.hi, o.si);
+        const oks = (a, b) => { let n = 0; for (let i = a; i < b; i++) if (ok.has(i)) n++; return n; }, same = (x, y) => level(heard[x].ch, heard[y].ch) >= 2;
+        for (const { a, b } of marks) {
+          if (oks(a, b) > (b - a) * 0.6) continue;                       // 講稿本來就有這幾個字
+          // q：重念從哪個字開始；x：第一次是從哪個字開始；e：第一次念到哪裡
+          for (let q = b; q <= Math.min(heard.length - 2, b + 10); q++) for (let x = Math.max(0, a - 45); x < a - 1; x++) {
+            if (!same(x, q)) continue;
+            let m = 0, miss = 0, good = 0;
+            for (let k = 0; x + k < a && q + k < heard.length; k++) { if (same(x + k, q + k)) { good++; m = k + 1; } else if (++miss > 1 + k * 0.2) break; }
+            const si = ok.get(x) ?? ok.get(q), head = lines.some(l => l.a === si), gap = a - x - m, v = good - (q - b) * 0.3 - gap * 0.3;
+            if (good < 2 || (good < 4 && !head) || gap > 12 || oks(x + m, a) > good * 0.34 || oks(b, q) > 2) continue;
+            if (oks(x, x + m) + oks(q, q + m) > m * 1.4) continue;       // 兩段都各自對得上講稿：是前後兩句長得像，不是重念
+            if (!hit || v > hit.v) hit = { v, x, e: x + m, q, si: ok.get(x) ?? null, sq: ok.get(q) ?? null };
+          }
+          if (hit) break;
+        }
+      }
+      if (!hit) { out.push(run); break; }
+      const { e, q } = hit;
+      const start = Math.min(hit.si ?? hit.sq ?? run.from, hit.sq ?? hit.si ?? run.from), li = Math.max(0, lines.findIndex(l => l.b > start));
+      if (e > 0) out.push({ ...run, ...part(heard, run, 0, e), to: Math.min(run.to, start + e - hit.x) });
+      said.push({ run: -1, key: 'x' + run.times[e], text: part(heard, run, e, q).text, t0: run.times[e], t1: run.times[q - 1], after: li, before: null, at: li, off: true });
+      run = { ...run, ...part(heard, run, q, heard.length), from: start };
+    }
+    return { runs: out, said };
+  }
+
   // runs：[{from,to,text,times}]，每次倒回去重念就是新的一輪。回傳每一句的所有版本與建議採用的版本
   function review(text, runs) {
     const script = tokenize(text), lines = splitLines(text, script);
-    const takes = lines.map(() => []), extras = [];
+    const cut = retakes(script, lines, runs), takes = lines.map(() => []), extras = cut.said;
+    runs = cut.runs;
     runs.forEach((run, ri) => {
       const heard = tokenize(run.text, false);
       if (!heard.length) return;
@@ -379,7 +437,8 @@
       const more = asides(ops, left.map(i => heard[i]), lines, ri > 0, script).map(x => ({ ...x, a: left[x.a], b: left[x.b - 1] + 1 }));
       if (more.length) {
         drop(more);
-        for (const x of more) extras.push({ run: ri, key: 'x' + run.times[x.a], text: said(heard.slice(x.a, x.b)), t0: run.times[x.a], t1: run.times[x.b - 1], after: x.after, before: x.before, at: x.before ?? (x.after != null ? x.after + 1 : Math.max(0, lines.findIndex(l => l.b > run.from))) });
+        for (const x of more) extras.push({ run: ri, key: 'x' + run.times[x.a], text: said(heard.slice(x.a, x.b)), t0: run.times[x.a], t1: run.times[x.b - 1], after: x.after, before: x.before, at: x.before ?? (x.after != null ? x.after + 1 : Math.max(0, lines.findIndex(l => l.b > run.from))),
+          off: ((x.b === heard.length && ri < runs.length - 1) || (!x.a && ri > 0)) && oops(heard.slice(x.a, x.b)).length > 0 });
       }
       ops = ops.map(o => o.hi == null ? o : { ...o, hi: left[o.hi] });
       const byLine = new Map();
