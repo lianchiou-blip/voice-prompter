@@ -163,7 +163,9 @@ const DEMO = `你有沒有發現，越努力的人越容易焦慮？
 第三個方法，睡前寫下三件今天做得好的事情。
 
 你不用變成更好的人，你只要記得，你現在這樣就已經很好了。`;
-const words = t => E.tokenize(t).length;
+// 字數：中文一個字算一個，英文一個單字算一個；時間另外用拍數算（英文一個音節一拍）
+const words = t => E.tokenize(t).filter((x, i, a) => !/[a-z\u00c0-\u024f]/i.test(x.ch) || !i || x.sp || a[i - 1].e !== x.s).length;
+const beatsOf = t => E.beats(E.tokenize(t)).reduce((a, b) => a + b, 0);
 const mins = n => { const s = Math.round(n / 4.2); return s < 60 ? `約 ${Math.max(1, s)} 秒` : `約 ${Math.floor(s / 60)} 分 ${s % 60} 秒`; };
 const progress = s => s.session?.runs?.some(r => r.text) && s.session.src === s.text;
 function drawLibrary() {
@@ -171,12 +173,12 @@ function drawLibrary() {
   const all = [...scripts.values()].filter(s => !s.deleted).sort((a, b) => b.updated - a.updated);
   const show = all.filter(s => !q || (s.title + s.text).toLowerCase().includes(q));
   $('list').replaceChildren(...show.map(s => {
-    const n = words(s.text);
+    const n = words(s.text), long = beatsOf(s.text);
     const pct = progress(s) ? Math.min(100, Math.round(100 * s.session.pos / Math.max(1, n))) : 0, bar = el('i');
     bar.style.width = pct + '%';
     return el('article', { className: 'row' },
       el('h2', { textContent: s.title || '未命名' }),
-      el('span', { className: 'dim', textContent: `${n} 字，${mins(n)}` }),
+      el('span', { className: 'dim', textContent: `${n} 字，${mins(long)}` }),
       el('p', { className: 'dim', textContent: s.text.replace(/\s+/g, ' ').slice(0, 160) }),
       pct ? el('div', { className: 'meter' }, el('span', {}, bar), `念到 ${pct}%`) : null,
       el('div', { className: 'acts' },
@@ -235,7 +237,7 @@ addEventListener('drop', e => { e.preventDefault(); if (view === 'library' && e.
 
 /* ---------- 編輯 ---------- */
 function drawEditor() { $('title').value = cur.title; $('body').value = cur.text; $('saved').textContent = ''; tally(); }
-function tally() { const n = words($('body').value); $('count').textContent = `${n} 字，${mins(n)}`; $('read').disabled = !n; }
+function tally() { const n = words($('body').value); $('count').textContent = `${n} 字，${mins(beatsOf($('body').value))}`; $('read').disabled = !n; }
 $('title').oninput = $('body').oninput = () => {
   cur.title = $('title').value; cur.text = $('body').value; tally();
   save(cur, 'text'); $('saved').textContent = '已儲存';
@@ -373,6 +375,14 @@ addEventListener('resize', () => view === 'prompter' && applyPrefs());
 let vis = 0, visV = 0, rate = 4.2, heardAt = 0, moveAt = 0, movePos = 0, topY = 0, vel = 0, raf = 0, lastT = 0, filling = null, rowTop = [], spanTop = [], first = [], count = [];
 // prefs.lag：辨識大約比嘴巴慢幾秒。每支手機不同、網頁量不到，所以讓人自己微調。寧可少估：慢一點還看得到字，超前就找不到自己念到哪
 let rateS = 4.2, beat = 0.6, rest = [], spoke = [];
+// 語速、填色、捲動都用「拍」算，不用「第幾個字」：英文一個字母一格，一秒會念過十幾格，用格數算永遠追不上。中文一字一拍，兩者相同
+let sum = [0];
+const toB = p => { const i = Math.min(sum.length - 1, Math.max(0, Math.floor(p))); return sum[i] + ((sum[i + 1] ?? sum[i]) - sum[i]) * (p - i); };
+function toT(b) {
+  const n = sum.length - 1; if (b <= 0) return 0; if (b >= sum[n]) return n;
+  let lo = 0, hi = n; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (sum[m] <= b) lo = m; else hi = m; }
+  return lo + (b - sum[lo]) / (sum[hi] - sum[lo]);
+}
 function measure() {
   rowTop = rows.map(r => r.offsetTop);
   spanTop = []; first = []; count = [];
@@ -418,15 +428,15 @@ function mark(force) {
 function progressInfo() {
   const pos = tracker.pos;
   $('track').firstElementChild.style.transform = `scaleX(${pos / Math.max(1, tokens.length)})`;
-  const t = pos >= endPos() ? '念完了' : '剩' + mins(tokens.length - pos);
+  const t = pos >= endPos() ? '念完了' : '剩' + mins(sum.at(-1) - sum[pos]);
   if ($('left').textContent !== t) $('left').textContent = t;
 }
 // 從確認的位置往前推 sec 秒會念到哪。逗號、句號會換氣，推過去要多花時間，才不會你停下來它還往前跑
 function reach(p, sec) {
-  const top = Math.min(tokens.length, p + Math.max(6, Math.ceil(beat * rateS) + 3));
+  const top = Math.ceil(toT(toB(p) + Math.max(6, Math.ceil(beat * rateS) + 3)) - 1e-6);
   while (p < top) {
-    const cost = 1 / rateS + (rest[p] || 0);
-    if (sec < cost) return p + Math.min(1, sec * rateS);
+    const w = (sum[p + 1] - sum[p]) / rateS, cost = w + (rest[p] || 0);
+    if (sec < cost) return p + Math.min(1, sec / w);
     sec -= cost; p++;
   }
   return top;
@@ -446,7 +456,8 @@ function chart() {
   const n = tokens.length, y = new Float64Array(n + 1), R = 5;
   rowH = parseFloat(getComputedStyle($('roll')).lineHeight) || 60; spanH = spans[0]?.offsetHeight || rowH;
   const text = cur.text;
-  rest = tokens.map((t, i) => { const c = text.slice(t.e, tokens[i + 1]?.s ?? t.e); return /[。！？!?\n]/.test(c) ? 0.45 : /[，、；：,;:]/.test(c) ? 0.15 : 0; });
+  sum = [0]; for (const w of E.beats(tokens)) sum.push(sum[sum.length - 1] + w);
+  rest = tokens.map((t, i) => { const c = text.slice(t.e, tokens[i + 1]?.s ?? t.e); return /[。！？!?\n]|\.\s/.test(c) ? 0.45 : /[，、；：,;:]/.test(c) ? 0.15 : 0; });
   for (let a = 0; a < n;) {
     let b = a + 1; while (b < n && spanTop[b] === spanTop[a]) b++;
     const next = b < n ? spanTop[b] : spanTop[a];
@@ -456,17 +467,18 @@ function chart() {
   y[n] = n ? spanTop[n - 1] : 0;
   // 字很大時一行只有兩三個字，慢個幾個字就差好幾行：一行字越少，捲動要跟得越緊
   let k = 1; for (let t = 1; t < n; t++) if (spanTop[t] !== spanTop[t - 1]) k++;
-  tight = Math.min(3, Math.max(1, 5 * k / Math.max(1, n)));
-  path = Array.from(y, (_, t) => { let sum = 0; for (let k = -R; k <= R; k++) sum += y[Math.min(n, Math.max(0, t + k))]; return Math.max(0, sum / (2 * R + 1) - rowH / 2 - eyeY()); });
+  tight = Math.min(3, Math.max(1, 5 * k / Math.max(1, sum[n])));
+  const yAt = p => { const i = Math.floor(p); return y[i] + ((y[i + 1] ?? y[i]) - y[i]) * (p - i); };
+  path = Array.from(y, (_, t) => { let all = 0; for (let k = -R; k <= R; k++) all += yAt(toT(sum[t] + k)); return Math.max(0, all / (2 * R + 1) - rowH / 2 - eyeY()); });
 }
 function pathAt(p) { const t = Math.min(path.length - 1, Math.max(0, p)), i = Math.floor(t); return path[i] + ((path[i + 1] ?? path[i]) - path[i]) * (t - i); }
 // 從畫面現在的地方，平滑接到目前這句
 function anchor(v = 0) { run = vis; runV = 0; slip = topY - pathAt(run); slipV = v; pull = Math.abs(slip) > rowH * 5 ? 6 : 4; }
 function glide(dt) {
-  if (Math.abs(vis - run) > 14) anchor(vel);                                           // 倒回或跳到遠處
-  const want = Math.max(-4, Math.min(rateS * 2, Math.min(visV, rateS) * 0.8 + (vis - run) * 1.1 * tight));
+  if (Math.abs(toB(vis) - toB(run)) > 14) anchor(vel);                                           // 倒回或跳到遠處
+  const want = Math.max(-4, Math.min(rateS * 2, Math.min(visV, rateS) * 0.8 + (toB(vis) - toB(run)) * 1.1 * tight));
   runV += (want - runV) * (1 - Math.exp(-dt * tight / 0.6));
-  run = Math.min(tokens.length, Math.max(0, run + runV * dt));
+  run = toT(toB(run) + runV * dt);
   const w = pull; slipV += (-w * w * slip - 2 * w * slipV) * dt; slip += slipV * dt;
   if (Math.abs(slip) < 0.3 && Math.abs(slipV) < 3) slip = slipV = 0;
   const y = Math.max(0, pathAt(run) + slip);
@@ -480,7 +492,7 @@ function place(y) {   // 整數部分用捲動、小數部分用位移，慢速�
 // 箭頭貼著正在念的那一行走，換行時很快滑到下一行，不會指在兩行中間
 function point(dt) {
   if (!tokens.length) return;
-  const t = Math.min(tokens.length - 1, Math.max(0, Math.floor(vis + rateS * (visV > 0.5 ? 0.12 : 0) + 0.05)));
+  const t = Math.min(tokens.length - 1, Math.max(0, Math.floor(toT(toB(vis) + rateS * (visV > 0.5 ? 0.12 : 0) + 0.05))));
   if (spanTop[t] !== spanTop[arrowRow]) { hop = dt ? hop + spanTop[arrowRow] - spanTop[t] : 0; if (Math.abs(hop) > rowH * 3) hop = 0; }
   arrowRow = t; hop *= dt ? Math.exp(-dt / 0.06) : 0; if (Math.abs(hop) < 0.3) hop = 0;
   arrowY = spanTop[t] - topY + hop;
@@ -500,13 +512,13 @@ function frame(now) {
   const dt = Math.min(0.05, lastT ? (now - lastT) / 1000 : 0.016); lastT = now;
   const quiet = listening && heardAt ? (performance.now() - heardAt) / 1000 : Infinity, to = guess(quiet);
   rateS += (rate - rateS) * (1 - Math.exp(-dt / 0.8));
-  if (to < vis - 8) { vis = to; visV = 0; }                                              // 倒回去重念：直接退回
+  if (toB(to) < toB(vis) - 8) { vis = to; visV = 0; }                                              // 倒回去重念：直接退回
   else {
-    const moving = to > tracker.pos && quiet < beat, d = to - vis;
+    const moving = to > tracker.pos && quiet < beat, d = toB(to) - toB(vis);
     const want = Math.max(quiet > beat + 0.9 ? -3 : 0, Math.min(Math.max(rateS * 2, d * 3), (moving ? rateS : 0) + d * 2.5));
     visV += (want - visV) * (1 - Math.exp(-dt / 0.12));
-    vis = Math.min(tokens.length, Math.max(0, vis + visV * dt));
-    if (Math.abs(to - vis) < 0.05 && Math.abs(visV) < 0.2) { vis = to; visV = 0; }
+    vis = toT(toB(vis) + visV * dt);
+    if (Math.abs(toB(to) - toB(vis)) < 0.05 && Math.abs(visV) < 0.2) { vis = to; visV = 0; }
   }
   mark(false);
   let still = true;
@@ -517,10 +529,10 @@ function frame(now) {
 }
 // 看最近幾秒「總共念了幾個字 ÷ 花了幾秒」，換氣時間另外扣掉；辨識一次送很多字時也不會誤以為你念很快
 function pace() {
-  const now = performance.now(), d = tracker.pos - movePos, s = (now - moveAt) / 1000;
+  const now = performance.now(), d = toB(tracker.pos) - toB(movePos), s = (now - moveAt) / 1000;
   // 這段時間送來的字數夠多，表示你一直在念，只是手機隔很久才送一次；字太少就是你停頓了，不算進節奏
   if (d > 0 && d < 40 && s > 0.05 && s < 5 && d > s * rate * 0.55) beat += (Math.min(4, Math.max(0.3, s)) - beat) * 0.3;
-  if (d > 0 && d < 30 && s < 5) {
+  if (d > 0 && d < 30 && d < s * 9 + 6 && s < 5) {      // 一瞬間前進太多是跳句，不是念得快
     let br = 0; for (let t = movePos; t < tracker.pos; t++) br += rest[t] || 0;
     spoke.push([d, Math.max(0.05, s - br)]); if (spoke.length > 14) spoke.shift();
     let n = 9, sec = 9 / 4.2; for (const [a, b] of spoke) { n += a; sec += b; }
@@ -572,7 +584,10 @@ function onText(text) {
   if (!listening && !tailing) return;
   const now = tailing ? Math.min(clock(), tailing.at) : clock(), toks = E.tokenize(text, false);
   const old = liveTimes.length, k = toks.length - old;
-  for (let i = 1; i <= k; i++) { const from = Math.max(lastText, now - k * 260); liveTimes.push(from + (now - from) * i / k); }
+  if (k > 0) {   // 一次送來好幾個字：照每個音的長短，往回分配時間
+    const w = E.beats(toks).slice(old), all = w.reduce((x, y) => x + y, 0), from = Math.max(lastText, now - all * 260);
+    let at = 0; for (const x of w) { at += x; liveTimes.push(from + (now - from) * at / all); }
+  }
   liveTimes.length = toks.length;
   lastText = now;
   toks.forEach((t, i) => t.t = liveTimes[i]);

@@ -84,6 +84,29 @@
     return out;
   }
 
+  // 英文字大約幾個音節：數母音群，扣掉不發音的字尾（make、makes、liked）
+  function syllables(w) {
+    const n = (w.match(/[aeiouy\u00c0-\u024f]+/g) || []).length;
+    const mute = (/[^aeiouy]e$/.test(w) && !/[^aeiouy]le$/.test(w)) || /[^aeiouytd]ed$/.test(w) || /[^aeiouyszxcgh]es$/.test(w);
+    return Math.max(1, n - (mute ? 1 : 0));
+  }
+  // 每個 token 念起來佔幾拍：中文一個字一拍；英文一個字母一個 token，整個字有幾個音節就分幾拍，縮寫（GPT）一個字母一拍
+  function beats(tokens) {
+    const out = new Array(tokens.length).fill(1);
+    for (let a = 0; a < tokens.length;) {
+      let b = a + 1;
+      if (isLatin(tokens[a].ch)) {
+        while (b < tokens.length && isLatin(tokens[b].ch) && !tokens[b].sp && tokens[b].s === tokens[b - 1].e) b++;
+        const w = tokens.slice(a, b).map(t => t.ch).join('');
+        const caps = (w.match(/[A-Z]{2,5}(?![a-z])/g) || []).join('').length, rest = w.replace(/[A-Z]{2,5}(?![a-z])/g, '');
+        const n = caps + (rest ? syllables(rest.toLowerCase()) * 0.5 + rest.length * 0.18 : 0);   // strength 和 idea 音節數差很多，念起來沒差那麼多：音節、字母各算一半
+        for (let i = a; i < b; i++) out[i] = n / (b - a);
+      }
+      a = b;
+    }
+    return out;
+  }
+
   // 沒有標點的長句，依詞界切成大約 13 個字一段，優先斷在「但是、所以、如果」這類詞前面
   const LONG = 24, FIT = 13;
   const joint = /^(但是|可是|不過|然後|所以|因為|而且|如果|結果|後來|其實|因此|或者|並且|雖然|只要|當|而|那)$/, clingy = /^[的了嗎呢吧啊喔們地得著過]/;
@@ -528,6 +551,6 @@
     return { pos: p => to[Math.max(0, Math.min(o.length, p))], line };
   }
 
-  const api = { tokenize, splitLines, Tracker, FEEL, review, remap, level, sayNumber };
+  const api = { tokenize, splitLines, beats, Tracker, FEEL, review, remap, level, sayNumber };
   if (typeof module === 'object' && module.exports) module.exports = api; else root.Engine = api;
 })(typeof self !== 'undefined' ? self : globalThis);

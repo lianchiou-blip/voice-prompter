@@ -163,6 +163,12 @@ test('停頓後的下一句，不會蓋掉前一句', () => {
   assert.equal(go([[C('今天天器')], [C('今天天器'), C('今天天氣很好')], [C('今天天器'), C('今天天氣很好'), C('今天天氣很好我們')]]), '今天天氣很好我們');   // Android 越吐越長
   assert(S.wiped('第一早睡', '第二')); assert(S.wiped('很簡單', '可')); assert(!S.wiped('第一早睡', '第一早睡第二')); assert(!S.wiped('地義早睡', '第一早睡喝水'));
 });
+test('語速用拍數算：中文一字一拍，英文看單字長短', () => {
+  const b = t => { const w = E.beats(E.tokenize(t)); assert.equal(w.length, E.tokenize(t).length); return w.reduce((x, y) => x + y, 0); };
+  assert(E.beats(E.tokenize('今天有30%的人')).every(x => x === 1));
+  assert.equal(Math.round(b('GPT')), 3); assert(b('I') < 1.2 && b('beautiful') > 2 && b('beautiful') < 4);
+  const s = b('Today I want to share three simple habits that changed my life.'); assert(s > 12 && s < 20, s);      // 12 個單字，約 16 個音節
+});
 test('長稿速度', () => {
   const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);
   tr.seek(1500); let t = Date.now(); for (let i = 0; i < 50; i++) tr.feed(h.slice(0, 1500 + i));
