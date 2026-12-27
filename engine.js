@@ -179,11 +179,11 @@
     flexible: { near: 3.2, skip: 5.4, back: 8, wide: 11, lost: 6, hop: 4, far: 7, back2: 9, tol: 4, slope: 0.25 },
   };
   class Tracker {
-    constructor(tokens, feel) { this.f = FEEL[feel] || FEEL.flexible; this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; this.since = 0; this.trail = [[0, 0]]; this.leap = null;
+    constructor(tokens, feel) { this.f = FEEL[feel] || FEEL.flexible; this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; this.since = 0; this.at = 0; this.trail = [[0, 0]]; this.leap = null;
       let n = 0; this.open = tokens.map((t, i) => n += !i || t.s - tokens[i - 1].e > (t.sp ? 1 : 0) ? 1 : 0); }      // 到這個字為止有幾個句子開頭（前面是標點或換行）
     get lost() { return this.miss >= 10; }
     // had：接著念時，這一輪之前已經聽到幾個字
-    seek(pos, had = 0) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; this.since = 0; this.trail = [[had, this.pos]]; this.leap = null; }
+    seek(pos, had = 0) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; this.since = 0; this.at = had; this.trail = [[had, this.pos]]; this.leap = null; }
     // 念到第 i 個字的時候，最遠到過講稿的哪裡
     reached(i) { let far = -1; for (const [at, p] of this.trail) if (at <= i + 2 && p > far) far = p; return far; }
     // 跳到很遠的地方要對上幾個字。連著標點後面的下一句也對上，是真的在念稿；從一句開頭對上的也可能是跳句（開頭一兩個字可能聽錯）；
@@ -193,7 +193,7 @@
     feed(heard) {
       const fresh = Math.max(0, heard.length - this.seen);
       this.seen = heard.length;
-      this.since += fresh;      // 離上次對上講稿，又聽到幾個字
+      this.at = Math.min(this.at, heard.length); this.since = heard.length - this.at;      // 離上次對上講稿的那個字（at），又聽到幾個字。用位置相減，尾巴被改掉也不會算錯
       let base = heard.length;
       for (let n = 0; base > 0 && n < TAIL && heard.length - base < 36;) n += heft(heard[--base]) < 1 ? 0.55 : 1;
       const h = heard.slice(base);
@@ -206,13 +206,12 @@
       if (!hit && this.miss + fresh >= this.f.lost && Math.abs(heard.length - this.wideAt) >= 4) { this.wideAt = heard.length; hit = this.scan(h, 0, this.t.length, true); }
       if (!hit) { this.miss += fresh; return null; }
       this.miss = 0;
-      if (hit.end >= pos) this.since = hit.end === pos ? Math.max(this.since, hit.rest) : hit.rest; else this.since = 0;
-      if (hit.end === pos) return null;
+      if (hit.end === pos) { this.at = Math.min(this.at, heard.length - hit.rest); return null; }
       const back = hit.end < pos, at = heard.length - hit.rest;
       this.pos = hit.end;
       if (!back) {
         if (hit.start - pos > 8) this.leap = { pos, at }; else if (this.leap && at - this.leap.at > 12) this.leap = null;
-        this.trail.push([at, hit.end]);
+        this.at = at; this.trail.push([at, hit.end]);
         return { pos: hit.end, back, from: hit.start, cut: base + hit.h0 };
       }
       // 剛開始重念時只聽到三四個字，對上的位置可能差幾個字，附近都試一次、挑最像的。
@@ -228,12 +227,13 @@
       const { leap } = this, resumed = leap && Math.abs(r.from - leap.pos) <= 3;
       if (resumed || r.from >= this.reached(r.cut) - 3 || r.cut < this.trail[0][0] - 3) {
         if (!resumed && pos - r.e <= 4) { this.pos = pos; return null; }
-        this.pos = r.e; this.leap = null;
+        this.pos = r.e; this.leap = null; this.at = heard.length - hit.rest;
         this.trail = this.trail.filter(x => x[1] < r.e); this.trail.push([heard.length - hit.rest, r.e]);
         return { pos: r.e, back, same: true };
       }
       this.pos = r.e; this.leap = null;
-      this.trail = [[0, r.from], [heard.length - r.cut - hit.rest, r.e]];
+      this.at = Math.max(0, heard.length - r.cut - hit.rest);
+      this.trail = [[0, r.from], [this.at, r.e]];
       return { pos: r.e, back, from: r.from, cut: r.cut };
     }
     // 倒回時找出「從哪個字開始重念」：從剛對上的地方往回一字一字比，連續幾個字對不上就是重念的起點。
@@ -296,7 +296,7 @@
             else if (home) ;
             else if (far ? (end < pos ? (c.w + c.m) / 2 < this.f.back2 : c.w < this.far(start, end)) || c.m < span * 0.7 : skip > 2 ? c.m < this.f.hop : end - pos > 2 && c.a < (end - pos) * 0.55) continue;
             const s = c.s - cost;
-            if (c.s >= need && c.m >= 2 && (c.r >= 2 || end - pos <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0, rest: m - i, raw: c.s - c.o - (m - i) * 0.6 };
+            if (c.s >= need && c.m >= 2 && (c.r >= 2 || Math.abs(end - pos) <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0, rest: m - i, raw: c.s - c.o - (m - i) * 0.6 };
           }
         }
         // 之前就聽到的字得的分數記在 o，等一下只比「剛聽到的字」
@@ -304,7 +304,8 @@
         prev = row;
       }
       // 「第一個方法」重念時也很像「第二個方法」：前面念過的地方一樣像或更像，就先不往後跳，等多聽幾個字
-      if (best && best.end - pos > this.since - best.rest + 1 && rival >= best.raw - 0.5) return null;
+      // 辨識器常漏掉幾個字，念得越久誤差越大，只要是從剛剛念過的地方一路接過來的，容許的差距就跟著放寬，不然副歌會一直等下去
+      if (best && best.end - pos > this.since - best.rest + 1 + (best.start < pos - 2 ? this.since * 0.15 : 0) && rival >= best.raw - 0.5) return null;
       return best;
     }
   }

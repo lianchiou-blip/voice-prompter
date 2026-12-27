@@ -129,6 +129,7 @@ async function connect() {
 /* ---------- 畫面切換 ---------- */
 let view = '', cur = null;
 function go(v, s = cur) {
+  settle(); typing = null;      // 改到一半的字先收下
   document.activeElement?.blur?.();      // 藏起來的輸入框在 Safari 還會收到鍵盤，先放掉
   if (view === 'prompter' && v !== 'prompter') leavePrompter();
   view = v; cur = s;
@@ -172,7 +173,7 @@ function adapt(s) {
   const o = s.session, map = E.remap(o.src, s.text);
   if (!map) return;
   const move = (from, to = {}) => { for (const k in from || {}) if (map.line[k] >= 0) to[map.line[k]] = from[k]; return to; };
-  o.edits = move(o.edits); o.picks = move(o.picks);
+  o.edits = move(o.edits); o.picks = move(o.picks); o.again = move(o.again);
   for (const r of o.runs) { r.from = map.pos(r.from); r.to = map.pos(r.to); }
   o.pos = map.pos(o.pos); o.src = s.text; save(s);
 }
@@ -311,7 +312,11 @@ function wordStarts(str, off) {
 }
 function drawPrompter() {
   if (!ses || cur.session !== ses || ses.src !== cur.text) {
-    if (cur.session?.t0 && cur.session.src !== cur.text) { const s = cur, old = s.session; toast('講稿改了大半，會從頭開始記錄', '保留舊版', () => { const c = create((s.title || '未命名') + '（舊版）', old.src); c.session = old; save(c); }); }
+    if (cur.session?.src !== cur.text && cur.session?.runs?.some(r => r.text)) {      // 先把念過的那份存好再重來，不能只留幾秒讓人決定
+      const old = cur.session, c = { id: uid(), title: (cur.title || '未命名') + '（舊版）', text: old.src, session: old };
+      save(c, 'text'); save(c);
+      if (!unsaved.has(c.id)) toast(`講稿改了大半，會從頭開始記錄。之前念的留在「${c.title}」`, '不用留', () => { c.deleted = true; save(c, 'deleted'); if (view === 'library') drawLibrary(); });
+    }
     if (cur.session?.src !== cur.text || !cur.session) cur.session = { v: 2, src: cur.text, t0: 0, pos: 0, runs: [], pauses: [], edits: {}, picks: {} };
     ses = cur.session;
   }
@@ -792,8 +797,8 @@ addEventListener('keydown', e => {
   else return;
   e.preventDefault();
 });
-document.addEventListener('visibilitychange', () => { if (document.hidden && view === 'prompter' && listening) { finishNow(); say('畫面離開過，已自動暫停。按「繼續」接著念。'); } if (!document.hidden) catchUp(); });
-addEventListener('pagehide', () => view === 'prompter' && store());
+document.addEventListener('visibilitychange', () => { if (document.hidden) settle(); if (document.hidden && view === 'prompter' && listening) { finishNow(); say('畫面離開過，已自動暫停。按「繼續」接著念。'); } if (!document.hidden) catchUp(); });
+addEventListener('pagehide', () => { settle(); if (view === 'prompter') store(); });
 
 /* ---------- 校對 ---------- */
 let fresh = false;
@@ -802,17 +807,23 @@ let computed = '';
 function compute() {
   const key = cur.id + ses.t0 + ses.src + ses.runs.map(r => r.from + ':' + r.to + r.text).join('|');
   if (key !== computed) { result = E.review(ses.src, ses.runs.filter(r => r.text)); computed = key; }
-  ses.edits ||= {}; ses.picks ||= {}; ses.extra ||= {}; }
+  ses.edits ||= {}; ses.picks ||= {}; ses.extra ||= {}; ses.again ||= {};
+  // 按過「重念」的句子：真的念了新的一次，才換掉之前改好的字
+  for (const i in ses.again) if (result[i]?.takes.some(t => t.t0 > ses.again[i] && t.cover >= 0.5)) { delete ses.edits[i]; delete ses.picks[i]; delete ses.again[i]; }
+}
 /* 念完：問要不要輸出文字講稿 */
 let which = 'said';
 function askExport() {
   compute(); which = 'said'; $('edone').textContent = unsaved.has(cur.id) ? '儲存空間滿了，這次念的還沒存到。請先複製或下載，再回講稿庫刪掉不用的講稿。' : '';
-  const use = result.map((r, i) => i).filter(i => !result[i].silent), diff = use.filter(i => pickOf(i) && differs(i) && ses.edits[i] == null).length, miss = use.filter(i => !pickOf(i)).length, more = result.extras.filter(kept).length;
+  const use = result.map((r, i) => i).filter(i => !result[i].silent), diff = use.filter(i => pickOf(i) && differs(i) && ses.edits[i] == null).length, miss = use.filter(i => !pickOf(i) && !ses.edits[i]).length, more = result.extras.filter(kept).length;
   $('esum').textContent = diff || miss || more ? `有 ${[diff && `${diff} 句跟講稿不一樣`, miss && `${miss} 句沒念到`, more && `${more} 段講稿外多說的話`].filter(Boolean).join('、')}。` : '每一句都跟講稿一樣。';
   $('eshare').hidden = !navigator.share || !!self.claude?.use;
   drawExport(); $('export').showModal();
 }
-const chosen = () => which === 'said' ? txt() : result.filter(r => !r.silent).map(r => tidy(r.text.replace(/【[^】]*】|（[^）]*）/g, ''))).join('\n');
+// 講稿裡的提示（括號的四種寫法，跟提詞時略過的一樣）
+const bare = t => t.replace(/【[^】\n]*】|\[[^\]\n]*\]|（[^）\n]*）|\([^)\n]*\)/g, '');
+// 原本講稿：照原來的分段和標點，只拿掉提示
+const chosen = () => which === 'said' ? txt() : bare(ses.src).split('\n').map(l => l.trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
 function drawExport() { document.querySelectorAll('[data-which]').forEach(b => b.setAttribute('aria-pressed', b.dataset.which === which)); $('epre').textContent = chosen(); $('epre').scrollTop = 0; }
 document.querySelectorAll('[data-which]').forEach(b => b.onclick = () => { which = b.dataset.which; drawExport(); });
 $('ecopy').onclick = async () => {
@@ -853,7 +864,12 @@ function flow() {
   put(result.length);
   return out;
 }
+// 改到一半還沒按「完成」的字。離開、複製、改別句之前先收下，不會白打
+let typing = null;
+function settle() { if (typing && typing.inp.value !== typing.was) { typing.was = typing.inp.value; typing.put(typing.was.trim()); save(cur); } }
+$('review').addEventListener('click', e => e.target !== typing?.inp && settle(), true);
 function drawLines() {
+  settle(); typing = null;
   const use = result.map((r, i) => i).filter(i => !result[i].silent);
   const diff = use.filter(i => pickOf(i) && differs(i)).length, miss = use.filter(i => !pickOf(i)).length;
   const tabs = [['diff', diff, '不一樣'], ['miss', miss, '沒念到'], ['all', use.length, '全部句子']];
@@ -869,7 +885,8 @@ function drawLines() {
       el('div', { className: 'acts' }, el('button', { textContent: '改字', onclick() { editing = x.key; drawLines(); } }), el('button', { textContent: on ? '不要這段' : '放進字幕', onclick: change(() => set({ on: !on })) })));
   };
   const editor = (value, put) => {
-    const inp = el('input', { value, ariaLabel: '字幕文字' }), ok = change(() => { put(inp.value.trim()); editing = -1; });
+    const inp = el('input', { value, ariaLabel: '字幕文字' }), ok = change(() => { put(inp.value.trim()); typing = null; editing = -1; });
+    typing = { inp, was: value, put };
     inp.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) ok(); };
     setTimeout(() => inp.focus());
     return el('li', {}, inp, el('div', { className: 'acts' }, el('button', { className: 'go', textContent: '完成', onclick: ok })));
@@ -884,10 +901,10 @@ function drawLines() {
         edited || !t ? el('p', { className: 'orig', textContent: '講稿：' + r.text }) : t.clean ? null : seg('orig', [{ t: '講稿：', k: '' }, ...t.orig])),
       el('div', { className: 'acts' },
         el('button', { textContent: '改字', onclick() { editing = i; drawLines(); } }),
-        !edited && t && !t.clean ? el('button', { textContent: '用講稿', onclick: change(() => ses.edits[i] = r.text.replace(/【[^】]*】|（[^）]*）/g, '')) }) : null,
-        edited ? el('button', { textContent: '還原', onclick: change(() => delete ses.edits[i]) }) : null,
+        !edited && t && !t.clean ? el('button', { textContent: '用講稿', onclick: change(() => ses.edits[i] = bare(r.text).trim()) }) : null,
+        edited ? el('button', { textContent: '還原', onclick: change(() => { delete ses.edits[i]; delete ses.again[i]; }) }) : null,
         r.takes.length > 1 ? el('button', { textContent: `第 ${r.takes.indexOf(t) + 1}／${r.takes.length} 次`, onclick: change(() => { ses.picks[i] = (r.takes.indexOf(t) + 1) % r.takes.length; delete ses.edits[i]; }) }) : null,
-        el('button', { textContent: '重念', onclick() { ses.pos = r.a; delete ses.edits[i]; delete ses.picks[i]; goAt(r.a); } })));
+        el('button', { textContent: '重念', onclick() { ses.again[i] = Date.now() - ses.t0; goAt(r.a); } })));
   }));
   drawRecs();
   if (!$('lines').children.length) $('lines').append(el('li', {}, el('p', { textContent: '這裡沒有句子要處理。' })));
@@ -916,14 +933,25 @@ function slice(text, a, b) {
   const k = E.tokenize(text), p = E.splitLines(text, k), n = Math.max(1, k.length);
   return p.map(l => ({ text: tidy(text.slice(l.s, l.e)), a: a + (b - a) * l.a / n, b: a + (b - a) * l.b / n }));
 }
+// 沒念到的句子算在哪一次錄影：跟著前一句有念到的，沒有就跟後一句
+const near = i => { const has = k => result[k] && !result[k].silent && pickOf(k); let k = i; while (k >= 0 && !has(k)) k--; if (k < 0) for (k = i; k < result.length && !has(k);) k++; return has(k) ? recAt(pickOf(k).t0) : 0; };
 function cues() {
   const from = rec > 0 ? recs()[rec] : 0, upto = rec >= 0 ? recs()[rec + 1] ?? Infinity : Infinity;
   const off = t => { t = Math.min(t, upto); let cut = from; if (prefs.nopause) for (const p of ses.pauses) if (p.b != null && p.a >= from && p.b <= t + 1) cut += p.b - p.a; return t - cut; };
   const c = [];
   for (const { i, x } of flow()) {
     if (x) { if (kept(x) && extraText(x) && (rec < 0 || recAt(x.t0) === rec)) c.push(...slice(extraText(x), off(x.t0) - 550, off(x.t1) + 100)); continue; }
-    const t = takeIn(i, rec), text = t && tidy(t === pickOf(i) ? final(i) : plain(t.read));
-    if (text) c.push({ text, a: off(t.t0) - 550, b: off(t.t1) + 100 });
+    const t = takeIn(i, rec), text = t ? tidy(t === pickOf(i) ? final(i) : plain(t.read)) : !pickOf(i) && ses.edits[i] && (rec < 0 || near(i) === rec) && tidy(ses.edits[i]);
+    if (text) c.push(t ? { text, a: off(t.t0) - 550, b: off(t.t1) + 100 } : { text, need: Math.max(800, beatsOf(text) * 240) });
+  }
+  // 沒聽到、自己補上的句子沒有時間：放在前後兩句中間，照字數分
+  for (let i = 0; i < c.length; i++) if (c[i].a == null) {
+    let j = i; while (c[j] && c[j].a == null) j++;
+    const gap = c.slice(i, j), need = gap.reduce((n, x) => n + x.need, 0), p = c[i - 1], q = c[j]?.a > (p?.a ?? -Infinity) ? c[j] : null;
+    let a = p ? p.b : q ? Math.min(Math.max(0, q.a - need), q.a - 300 * gap.length) : 0, long = q ? Math.min(need, q.a - a) : need;
+    if (p && long < 600 * gap.length) { long = Math.min(600 * gap.length, (p.b - p.a) / 2 + Math.max(0, long)); a = q ? q.a - long : a; }      // 中間沒空檔：跟前一句借一點
+    for (const x of gap) { x.a = a; a = x.b = a + long * x.need / need; }
+    i = j - 1;
   }
   c.sort((x, y) => x.a - y.a);
   c.forEach((x, k) => { x.a += prefs.shift * 1000; x.b += prefs.shift * 1000; x.a = Math.max(0, x.a); if (k && x.a < c[k - 1].b) { c[k - 1].b = Math.max(c[k - 1].a + 200, x.a); x.a = Math.max(x.a, c[k - 1].b); } x.b = Math.max(x.b, x.a + 500); });

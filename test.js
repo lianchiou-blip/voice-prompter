@@ -203,6 +203,25 @@ test('辨識器送來空白，前面聽到的字要留著', () => {
   log.length = 0; say(''); say('第一步先想好你要跟誰說'); say(''); L.stop();
   assert(!log.includes('')); assert.equal(log.filter(t => t !== '|').at(-1), '第一步先想好你要跟誰說');
 });
+test('副歌重複：辨識器漏字、改字，也不會卡住或跳回第一次', () => {
+  const C = '慢慢來，沒關係，你已經做得很好了。\n深呼吸，放輕鬆，把今天放下來。\n', S = '今天很累對不對。\n' + C + '你不需要每一天都很厲害。\n' + C + '明天的事，明天再想。\n', k = E.tokenize(S);
+  const second = k.findIndex(t => t.s >= S.lastIndexOf('慢慢來')), end = k.findIndex(t => t.s >= S.indexOf('明天的事'));
+  for (const drop of [[], [second + 4, second + 5], [second + 2, second + 9, second + 15]]) for (const bad of [0, 1]) {
+    const tr = new E.Tracker(k), h = [], where = [];
+    k.forEach((t, i) => { if (!drop.includes(i)) { h.push(t); where.push(i); } });
+    for (let n = 3; n <= h.length; n += 2) {
+      const now = h.slice(0, n); if (bad && n % 6 < 2) now.splice(-3, 2, ...E.tokenize('得以', false));      // 尾巴先聽錯，下次才改對
+      tr.feed(now); const at = where[n - 1] + 1;
+      if (at > second + 3 && at < end) assert(tr.pos >= second - 1 && at - tr.pos <= 8, `漏 ${drop.length} 改 ${bad}：念到 ${at}，停在 ${tr.pos}`);
+    }
+  }
+});
+test('Android 改寫前一筆：數字、開頭改字都不重複；不同的句子不合併', () => {
+  globalThis.self = globalThis; globalThis.Engine = E; const S = globalThis.Listener;
+  const go = l => { const mem = { own: new Set(), seen: 0 }; let t; for (let i = 1; i <= l.length; i++) t = S.join(l.slice(0, i).map(x => Object.assign([{ transcript: x, confidence: 0 }], { isFinal: true })), mem, 100); return t; };
+  for (const l of [['這台相機我花了一萬兩千八百五十元', '這台相機我花了12,850元', '這台相機我花了12,850元結果只用了兩次'], ['覺得今天很累', '我覺得今天很累所以想早點睡'], ['家好', '大家好我是小安'], ['i set a timer for forty five minutes', 'i set a timer for 45 minutes and started'], ['at a friend told me', 'then a friend told me something']]) assert.equal(go(l), l.at(-1));
+  for (const l of [['看到別人升遷就覺得自己不夠好', '看到別人出國就覺得自己白活了'], ['第一早睡', '第二早起'], ['today i want to share', 'yesterday he went to school']]) assert.equal(go(l), l.join(' '));
+});
 test('長稿速度', () => {
   const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);
   tr.seek(1500); let t = Date.now(); for (let i = 0; i < 50; i++) tr.feed(h.slice(0, 1500 + i));

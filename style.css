@@ -65,6 +65,8 @@ position:fixed;inset:0;background:var(--pb);color:var(--cur);display:grid;grid-t
 .note{font-size:max(18px,.5em);font-weight:500;color:var(--note)}
 #guide{position:absolute;left:4px;width:calc(var(--fs)*.26);max-width:18px;height:calc(var(--fs)*1.65);fill:var(--uiline);stroke:none}
 .live #guide{fill:var(--rec)}
+.mirror #cue{transform:scaleX(-1)}
+.mirror #guide{left:auto;right:4px}.mirror #guide path{transform:scaleX(-1);transform-origin:50% 50%;transform-box:view-box}
 #dock{background:var(--pb);padding:0 12px 12px}
 #track{height:4px;background:var(--ui);border-radius:2px;overflow:hidden;margin-bottom:4px}
 #track i{display:block;height:100%;width:100%;background:var(--next);transform-origin:0 50%;transform:scaleX(0)}

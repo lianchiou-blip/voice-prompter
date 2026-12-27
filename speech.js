@@ -15,6 +15,26 @@
     }
     return Math.min(...row) <= max;
   }
+  // 拆成一個一個音：數字換成念法，「12,850」和「一萬兩千八百五十」才比得起來
+  const sounds = t => root.Engine?.tokenize ? root.Engine.tokenize(t, false).map(x => x.ch) : [...t.replace(/\s/g, '')];
+  // a 的字依序出現在 b 裡的有幾個（同音、音近都算）
+  function common(a, b) {
+    const like = root.Engine?.level || ((x, y) => x === y);
+    let row = new Array(b.length + 1).fill(0);
+    for (const x of a) { const next = [0]; for (let j = 1; j <= b.length; j++) next[j] = Math.max(row[j], next[j - 1], row[j - 1] + (like(x, b[j - 1]) ? 1 : 0)); row = next; }
+    return row[b.length];
+  }
+  // Android 還沒定案的一筆（信心是 0），下一筆常連開頭一起改掉，用寬一點的標準認：七成五以上的字照順序都在
+  function redone(last, t, mem) {
+    const key = last + '\n' + t, seen = mem.like ||= new Map();
+    if (!seen.has(key)) {
+      // 英文比單字，不比字母（兩句不同的英文，字母也會有一大半照順序對上）
+      const parts = /[\u3400-\u9fff]/.test(last + t) ? sounds : x => x.toLowerCase().split(/\s+/), a = parts(last), n = a.length, b = parts(t);
+      // 只有一兩個字時，只認「前面補了一個字」（家好 → 大家好）
+      seen.set(key, n < 3 ? b.length > n && common(a, b.slice(0, n + 1)) === n : b.length >= n * 0.7 && common(a, b.slice(0, Math.ceil(n * 1.3) + 2)) >= n * 0.75);
+    }
+    return seen.get(key);
+  }
   // Android 會把同一句越長越多地重複吐出來，有時還回頭改字：後一筆是前一筆的延續時只留後者
   // 排比句（你是怎麼開始的／你是怎麼堅持的）念完時長得也像「改了幾個字」，但它是從頭一個字一個字長出來的。
   // 所以前一筆定稿後才冒出來、一開始並不像的，就記在 mem.own：它是新的一句，之後再像也不能蓋掉前一句
@@ -24,7 +44,7 @@
     for (let i = 0; i < results.length; i++) {
       const t = results[i][0].transcript.trim(), last = parts[parts.length - 1];
       if (t) {
-        const more = last && grown(last, t);
+        const more = last && (grown(last, t) || (done && !sure && redone(last, t, mem)));
         if (last && done && (!more || (i >= mem.seen && gap > 600 && sure && !t.startsWith(last)))) mem.own.add(i);
         if (more && !mem.own.has(i)) parts[parts.length - 1] = t; else parts.push(t);
         done = results[i].isFinal; sure = results[i][0].confidence > 0;
@@ -35,10 +55,8 @@
   }
   // 停頓後送來的文字，開頭跟剛才那段對不上一半：是清空重來，不是改字
   function wiped(prev, t) {
-    const like = root.Engine?.level || ((x, y) => x === y), a = [...prev.replace(/\s/g, '')].slice(0, 24), b = [...t.replace(/\s/g, '')].slice(0, 36);
-    let row = new Array(b.length + 1).fill(0);
-    for (const x of a) { const next = [0]; for (let j = 1; j <= b.length; j++) next[j] = Math.max(row[j], next[j - 1], row[j - 1] + (like(x, b[j - 1]) ? 1 : 0)); row = next; }
-    return row[b.length] < a.length * 0.6;
+    const a = sounds(prev.slice(0, 80)).slice(0, 24), b = sounds(t.slice(0, 120)).slice(0, 36);
+    return common(a, b) < a.length * 0.6;
   }
   const GRANT = 20000, QUIET = 20000, CLOSE = 1500, TAIL = 1200, RETRY = 60000;   // 等授權、等回應、等前一個關閉、等最後幾個字、斷線重試的上限（毫秒）
   class Listener {
