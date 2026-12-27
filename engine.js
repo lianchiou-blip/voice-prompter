@@ -170,7 +170,8 @@
     return whole ? out : out.flatMap(l => chop(text, tokens, l));
   }
 
-  const TAIL = 20;
+  const TAIL = 20, LETTER = 0.6;      // 每次拿最後 20 個音去比；英文一個字母只算 0.6 個音，不然念一個 Instagram 就像對上九個字
+  const heft = t => isLatin(t.ch) ? LETTER : 1;
   // near 往前一點、skip 跳句、back 倒回、wide 全文找、lost 幾個字對不上就開始全文找
   // hop／far：跳到附近／跳到遠處，至少要對上幾個字。脫稿時常會講到稿子裡也有的詞，只對上一個詞不能動
   const FEEL = {
@@ -178,27 +179,42 @@
     flexible: { near: 3.2, skip: 5.4, back: 8, wide: 11, lost: 6, hop: 4, far: 7, back2: 9, tol: 4, slope: 0.25 },
   };
   class Tracker {
-    constructor(tokens, feel) { this.f = FEEL[feel] || FEEL.flexible; this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; this.since = 0; }
+    constructor(tokens, feel) { this.f = FEEL[feel] || FEEL.flexible; this.t = tokens; this.pos = 0; this.miss = 0; this.seen = 0; this.wideAt = 0; this.since = 0; this.trail = [[0, 0]]; this.leap = null;
+      let n = 0; this.open = tokens.map((t, i) => n += !i || t.s - tokens[i - 1].e > (t.sp ? 1 : 0) ? 1 : 0); }      // 到這個字為止有幾個句子開頭（前面是標點或換行）
     get lost() { return this.miss >= 10; }
-    seek(pos) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; this.since = 0; }
+    // had：接著念時，這一輪之前已經聽到幾個字
+    seek(pos, had = 0) { this.pos = Math.max(0, Math.min(this.t.length, pos)); this.miss = 0; this.seen = 0; this.since = 0; this.trail = [[had, this.pos]]; this.leap = null; }
+    // 念到第 i 個字的時候，最遠到過講稿的哪裡
+    reached(i) { let far = -1; for (const [at, p] of this.trail) if (at <= i + 2 && p > far) far = p; return far; }
+    // 跳到很遠的地方要對上幾個字。連著標點後面的下一句也對上，是真的在念稿；從一句開頭對上的也可能是跳句（開頭一兩個字可能聽錯）；
+    // 只對上句子中間的詞，多半是閒聊剛好提到
+    far(start, end) { const o = this.open; return this.f.far + (o[end - 1] > o[start + 1] ? 0 : o[start] > (start > 2 ? o[start - 3] : 0) ? 2 : 4); }
     // heard：這一輪到目前為止聽到的 token。回傳 null 或 {pos, back, from, cut}
     feed(heard) {
       const fresh = Math.max(0, heard.length - this.seen);
       this.seen = heard.length;
       this.since += fresh;      // 離上次對上講稿，又聽到幾個字
-      const base = Math.max(0, heard.length - TAIL), h = heard.slice(base);
+      let base = heard.length;
+      for (let n = 0; base > 0 && n < TAIL && heard.length - base < 36;) n += heft(heard[--base]) < 1 ? 0.55 : 1;
+      const h = heard.slice(base);
       if (h.length < 2) return null;
       const pos = this.pos;
       let hit = this.scan(h, Math.max(0, pos - 60), Math.min(this.t.length, pos + 60), false);
+      // 剛跳到後面：同時看看現在念的是不是接得上跳之前的地方，比較像就回去
+      if (this.leap) { const home = this.scan(h, Math.max(0, this.leap.pos - 4), Math.min(this.t.length, this.leap.pos + 30), false); if (home && home.end < pos && (!hit || home.raw > hit.raw)) hit = home; }
       // 全文搜尋比較花力氣，每多聽到 4 個字才找一次
       if (!hit && this.miss + fresh >= this.f.lost && Math.abs(heard.length - this.wideAt) >= 4) { this.wideAt = heard.length; hit = this.scan(h, 0, this.t.length, true); }
       if (!hit) { this.miss += fresh; return null; }
       this.miss = 0;
       if (hit.end >= pos) this.since = hit.end === pos ? Math.max(this.since, hit.rest) : hit.rest; else this.since = 0;
       if (hit.end === pos) return null;
-      const back = hit.end < pos;
+      const back = hit.end < pos, at = heard.length - hit.rest;
       this.pos = hit.end;
-      if (!back) return { pos: hit.end, back, from: hit.start, cut: base + hit.h0 };
+      if (!back) {
+        if (hit.start - pos > 8) this.leap = { pos, at }; else if (this.leap && at - this.leap.at > 12) this.leap = null;
+        this.trail.push([at, hit.end]);
+        return { pos: hit.end, back, from: hit.start, cut: base + hit.h0 };
+      }
       // 剛開始重念時只聽到三四個字，對上的位置可能差幾個字，附近都試一次、挑最像的。
       // 分數封頂：很久以前念過的一長串一定很像，不能因此蓋過剛剛重念的這幾個字
       let r = null;
@@ -207,7 +223,17 @@
         if (!r || v > r.v) r = { ...x, v, e };
       }
       if (r.e >= pos) { this.pos = pos; this.miss += fresh; return null; }      // 其實還停在原地（多半是閒聊講到前面的詞），不算重念
-      this.pos = r.e;
+      // 真的倒回重念：在那之前已經念過這裡了。如果是一路接著念過來、只是尾巴幾個字被辨識器改掉，
+      // 或剛才誤跳到後面、現在接回原處，都不是重念，不能在句子中間切成兩輪（會掉字）
+      const { leap } = this, resumed = leap && Math.abs(r.from - leap.pos) <= 3;
+      if (resumed || r.from >= this.reached(r.cut) - 3 || r.cut < this.trail[0][0] - 3) {
+        if (!resumed && pos - r.e <= 4) { this.pos = pos; return null; }
+        this.pos = r.e; this.leap = null;
+        this.trail = this.trail.filter(x => x[1] < r.e); this.trail.push([heard.length - hit.rest, r.e]);
+        return { pos: r.e, back, same: true };
+      }
+      this.pos = r.e; this.leap = null;
+      this.trail = [[0, r.from], [heard.length - r.cut - hit.rest, r.e]];
       return { pos: r.e, back, from: r.from, cut: r.cut };
     }
     // 倒回時找出「從哪個字開始重念」：從剛對上的地方往回一字一字比，連續幾個字對不上就是重念的起點。
@@ -237,6 +263,7 @@
       const m = h.length, n = hi - lo, pos = this.pos;
       let prev = new Array(n + 1).fill(null), best = null, rival = 0;
       // 連續對不上就放棄這條路徑，免得脫稿時被前文的高分一路帶著漂走
+      const w = h.map(heft);
       const alive = (c, cost) => c && c.s > cost && c.s - cost >= c.top - 6;
       for (let i = 1; i <= m; i++) {
         const row = new Array(n + 1).fill(null);
@@ -246,7 +273,7 @@
           const d = prev[j - 1], u = prev[j], l = row[j - 1];
           if (L) {
             const g = L > 1 ? 2 : 1.2, ahead = lo + j > pos ? 1 : 0;
-            c = d ? { s: d.s + g, top: Math.max(d.top, d.s + g), r: d.r + 1, m: d.m + 1, a: d.a + ahead, o: d.o, j0: d.j0, i0: d.i0 } : { s: g, top: g, r: 1, m: 1, a: ahead, o: 0, j0: j - 1, i0: i - 1 };
+            c = d ? { s: d.s + g, top: Math.max(d.top, d.s + g), r: d.r + 1, m: d.m + 1, w: d.w + w[i - 1], a: d.a + ahead, o: d.o, j0: d.j0, i0: d.i0 } : { s: g, top: g, r: 1, m: 1, w: w[i - 1], a: ahead, o: 0, j0: j - 1, i0: i - 1 };
           } else if (alive(d, 1.5)) c = { ...d, s: d.s - 1.5, r: 0 };
           if (alive(u, 1) && (!c || u.s - 1 > c.s)) c = { ...u, s: u.s - 1, r: 0 };
           if (alive(l, 1) && (!c || l.s - 1 > c.s)) c = { ...l, s: l.s - 1, r: 0 };
@@ -259,11 +286,15 @@
             if (end < pos) { need = this.f.back; cost += 2 + (pos - end) * 0.04; }      // 回頭重念：證據要夠
             else if (skip > 2) { need = this.f.skip + Math.min(skip, 60) * 0.08; cost += skip * 0.06; } // 跳句
             if (wide) need = this.f.wide;
+            // 剛剛跳到後面，現在念的又接得上跳之前的地方：剛才是誤跳，快點回去
+            const home = end < pos && this.leap && Math.abs(start - this.leap.pos - 1) <= 4 && c.w >= 5 && c.m >= Math.max(i - c.i0, j - c.j0) * 0.7;
+            if (home) { need = 4.5; cost = (m - i) * 0.6; }
             const far = end < pos || skip > 8, span = Math.max(i - c.i0, j - c.j0);
             // 照稿念但聽不清楚時，聽到的字數和稿子前進的字數差不多，這種跳躍可以放心跟；脫稿不會剛好對上
             const lead = end - pos, said = this.since - (m - i), paced = !wide && lead > 2 && said <= 40 && Math.abs(lead - said) <= this.f.tol + said * this.f.slope && c.m >= 3 && c.m >= span * 0.6;
             if (paced) { need = Math.min(need, 4.5); cost = (m - i) * 0.6; }
-            else if (far ? c.m < (end < pos ? this.f.back2 : this.f.far) || c.m < span * 0.7 : skip > 2 ? c.m < this.f.hop : end - pos > 2 && c.a < (end - pos) * 0.55) continue;
+            else if (home) ;
+            else if (far ? (end < pos ? (c.w + c.m) / 2 < this.f.back2 : c.w < this.far(start, end)) || c.m < span * 0.7 : skip > 2 ? c.m < this.f.hop : end - pos > 2 && c.a < (end - pos) * 0.55) continue;
             const s = c.s - cost;
             if (c.s >= need && c.m >= 2 && (c.r >= 2 || end - pos <= 1) && (!best || s > best.score)) best = { score: s, start, end, h0: c.i0, rest: m - i, raw: c.s - c.o - (m - i) * 0.6 };
           }

@@ -90,7 +90,7 @@
     watch(ms, act) { clearTimeout(this.dog); this.dog = setTimeout(act, ms); }
     open() {
       const r = this.rec = new SR();
-      let prev = '', began = Date.now(), at = 0, mem = { own: new Set(), seen: 0 };
+      let prev = '', began = Date.now(), at = 0, blank = false, mem = { own: new Set(), seen: 0 };
       const quiet = () => this.watch(QUIET, () => {
         this.on.log('no response');
         // 已經啟動、只是沒人說話：不算故障，換一個新的辨識器繼續聽
@@ -101,11 +101,14 @@
       r.onspeechstart = () => { this.on.log('speech'); quiet(); };
       r.onresult = e => {
         this.fails = this.silent = this.badAt = 0; if (this.rec === r) quiet();
-        const now = Date.now(), gap = now - at; at = now;
+        const now = Date.now(), gap = now - at, had = mem.seen;
         let t = join(e.results, mem, gap);
+        // 有時會送來一筆空白（停頓後清空、結束時的最後一筆）：先前聽到的字要留著，等下一筆有字的再判斷
+        if (!t) { mem.seen = had; blank = true; return; }
+        at = now;
         // iOS 停頓後會把文字清空重來：先把前一段定稿。短句（第一，早睡）清空後長度差不多，要看內容
-        if (t && ((prev.length > 6 && t.length < prev.length * 0.5) || (prev && gap > 500 && wiped(prev, t)))) { this.emit(); this.on.commit(); mem = { own: new Set(), seen: 0 }; t = join(e.results, mem); }
-        prev = t; this.pending = t;
+        if (t && ((prev.length > 6 && t.length < prev.length * 0.5) || (prev && (blank || gap > 500) && wiped(prev, t)))) { this.emit(); this.on.commit(); mem = { own: new Set(), seen: 0 }; t = join(e.results, mem); }
+        prev = t; this.pending = t; blank = false;
         if (!this.beat) this.beat = setTimeout(() => this.emit(), 70);
       };
       r.onerror = e => {

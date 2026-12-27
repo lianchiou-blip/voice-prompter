@@ -125,7 +125,7 @@ function live(S, said, step = 3) {
   let h = [], from = 0, to = 0; const put = a => a.length && runs.push({ from, to, text: a.map(t => t.ch).join(''), times: a.map(t => t.t) });
   for (let i = 0; i < all.length; i += step) {
     h = h.concat(all.slice(i, i + step)); const r = tr.feed(h);
-    if (r?.back) { put(h.slice(0, r.cut)); from = to = r.from; h = h.slice(r.cut); tr.seen = h.length; }
+    if (r?.back && !r.same) { put(h.slice(0, r.cut)); from = to = r.from; h = h.slice(r.cut); tr.seen = h.length; }
     to = Math.max(to, tr.pos);
   }
   put(h); const r = E.review(S, runs);
@@ -168,6 +168,40 @@ test('語速用拍數算：中文一字一拍，英文看單字長短', () => {
   assert(E.beats(E.tokenize('今天有30%的人')).every(x => x === 1));
   assert.equal(Math.round(b('GPT')), 3); assert(b('I') < 1.2 && b('beautiful') > 2 && b('beautiful') < 4);
   const s = b('Today I want to share three simple habits that changed my life.'); assert(s > 12 && s < 20, s);      // 12 個單字，約 16 個音節
+});
+test('辨識器回頭改尾巴的字，不算倒回重念', () => {
+  const long = E.tokenize(T + T), h = long, wrong = E.tokenize('時得', false);
+  for (const k of [100, 181, 205, 260]) {
+    const tr = new E.Tracker(long);
+    for (let i = 4; i <= k; i += 3) tr.feed(h.slice(0, i));
+    tr.feed(h.slice(0, k)); const a = tr.feed(h.slice(0, k - 2).concat(wrong)), b = tr.feed(h.slice(0, k + 3)), c = tr.feed(h.slice(0, k + 8));
+    for (const r of [a, b, c]) assert(!r?.back || r.same, `第 ${k} 字被當成重念`);
+    near(tr.pos, k + 8);
+  }
+  const tr = new E.Tracker(tok), s = T.slice(0, T.indexOf('【')), one = speak(tr, s);      // 真的重念還是要切開
+  assert(speak(tr, '因為我們總是在跟別人比較', one.heard).ev.some(r => r.back && !r.same));
+});
+test('閒聊提到稿子後面的詞，不會衝過去', () => {
+  const S = '大家好，今天要聊拍影片。\n第一步，先想好你要跟誰說話。\n第二步，拿起手機，直接錄三十秒。\n第三步，不要剪，先發出去再說。\n我剛開始的時候，每一支影片都只有幾十個人看。\n如果你喜歡這支影片，記得追蹤我的 Instagram，也可以用手機內建的相機來拍。\n我們下次見。', k = E.tokenize(S);
+  for (const feel of ['flexible', 'steady']) for (const w of ['我昨天在 Instagram 上面看到一個東西', '我覺得手機內建的相機就很好了']) {
+    const tr = new E.Tracker(k, feel), a = speak(tr, S.slice(0, S.indexOf('第二步'))), p = tr.pos;
+    const b = speak(tr, w, a.heard); assert(tr.pos <= p + 8, `${feel} ${w}：${p} → ${tr.pos}`);
+    speak(tr, '第二步拿起手機直接錄三十秒', b.heard); near(tr.pos, k.findIndex(t => t.s >= S.indexOf('第三步')));
+  }
+  const tr = new E.Tracker(k), a = speak(tr, S.slice(0, S.indexOf('第二步')));      // 真的跳句還是要跟上
+  speak(tr, '我剛開始的時候每一支影片', a.heard); near(tr.pos, k.findIndex(t => t.s >= S.indexOf('都只有')));
+});
+test('辨識器送來空白，前面聽到的字要留著', () => {
+  globalThis.self = globalThis; globalThis.Engine = E;
+  let rec; const src = require('fs').readFileSync(__dirname + '/speech.js', 'utf8'), log = [];
+  const w = { Engine: E, SpeechRecognition: class { constructor() { rec = this; } start() {} stop() {} abort() {} } };
+  new Function('self', src)(w);
+  const L = new w.Listener({ text: t => log.push(t), commit: () => log.push('|'), state() {}, log() {}, done() {} });
+  const say = t => { rec.onresult({ results: t ? [Object.assign([{ transcript: t, confidence: 0 }], { isFinal: false })] : [] }); L.emit(); };
+  L.start('zh-TW'); say('大家好我是小安今天要聊'); say(''); say('第一步先想好');
+  assert.deepEqual(log, ['大家好我是小安今天要聊', '|', '第一步先想好']);
+  log.length = 0; say(''); say('第一步先想好你要跟誰說'); say(''); L.stop();
+  assert(!log.includes('')); assert.equal(log.filter(t => t !== '|').at(-1), '第一步先想好你要跟誰說');
 });
 test('長稿速度', () => {
   const big = T.repeat(12), bt = E.tokenize(big), tr = new E.Tracker(bt), h = E.tokenize(big, false);

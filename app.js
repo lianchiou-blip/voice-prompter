@@ -13,14 +13,23 @@ const ls = {
 // 每篇講稿各存一份（tp:s:編號），開好幾個分頁也不會互相蓋掉
 const scripts = new Map();
 const KEY = 'tp:s:';
-const keep = s => ls.set('s:' + s.id, s);
+// 刪掉的稿只留一個記號（別的分頁和裝置要知道它被刪了），內容不留，空間才會真的空出來
+const grave = s => ({ id: s.id, title: '', text: '', session: null, deleted: true, updated: s.updated, textAt: s.textAt, sessAt: s.sessAt });
+const unsaved = new Set();   // 空間滿了、還沒存進去的講稿
+function keep(s) {
+  const ok = ls.set('s:' + s.id, s.deleted ? grave(s) : s);
+  if (ok) unsaved.delete(s.id); else unsaved.add(s.id);
+  return ok;
+}
+addEventListener('beforeunload', e => { if (unsaved.size) e.preventDefault(); });
+const FULL = '這台裝置的儲存空間滿了，這篇還沒存到。先別關掉這一頁，回講稿庫刪掉不用的講稿，就會自動補存。';
 // 存檔前先看別的分頁有沒有改過這篇：講稿文字和念稿紀錄各自以較新的為準，互不覆蓋
-function merge(s, kind) {
-  const d = ls.get('s:' + s.id);
+function merge(s, kind, d = ls.get('s:' + s.id)) {
   if (!d) return;
+  if (d.deleted) { if (!kind) s.deleted = true; return; }
   if (kind !== 'text' && (d.textAt || 0) > (s.textAt || 0)) { s.title = d.title; s.text = d.text; s.textAt = d.textAt; }
   if (kind !== 'session' && (d.sessAt || 0) > (s.sessAt || 0)) { s.session = d.session; s.sessAt = d.sessAt; }
-  if (kind !== 'deleted') s.deleted = d.deleted;
+  if (kind !== 'deleted') s.deleted = false;
 }
 const newer = s => { const m = s && s.id && scripts.get(s.id); return s && s.id && (!m || (s.updated || 0) > (m.updated || 0)); };
 function readAll() {
@@ -29,28 +38,50 @@ function readAll() {
   if (old) { let ok = true; for (const s of Object.values(old)) if (newer(s)) { scripts.set(s.id, s); ok = keep(s) && ok; } if (ok) try { localStorage.removeItem('tp:scripts'); } catch {} }
 }
 readAll();
+for (const s of scripts.values()) for (const k of ['title', 'text']) if (typeof s[k] !== 'string') s[k] = String(s[k] ?? '');   // 一篇資料壞掉，不能害整個講稿庫打不開
+for (const s of scripts.values()) if (s.deleted && (s.text || s.session)) { scripts.set(s.id, grave(s)); keep(s); }   // 以前刪掉的稿內容還佔著空間
 addEventListener('storage', e => {
   if (!e.key?.startsWith(KEY) || !e.newValue) return;
   const s = ls.get(e.key.slice(3));
   if (!newer(s)) return;
   if (cur?.id === s.id && view !== 'library') {   // 正在用的那篇不要從底下換掉
-    if ((s.textAt || 0) <= (cur.textAt || 0)) return;
+    if (s.deleted) return toast('這篇在別的分頁刪掉了。在這裡繼續寫或繼續念，就會留下來。');
+    if ((s.textAt || 0) <= (cur.textAt || 0)) { clearTimeout(catchTimer); catchTimer = setTimeout(catchUp, 3500); return; }
     if (view === 'editor') { merge(cur, 'session'); drawEditor(); $('saved').textContent = '已更新成別的分頁改過的內容'; }
     else toast('這篇在別的分頁改過，離開再進來就會用新版');
     return;
   }
   scripts.set(s.id, s); if (view === 'library') drawLibrary();
 });
+// 別的分頁錄了新的、這裡沒有動過：換成新的那份，免得這個舊分頁之後把它蓋掉
+let catchTimer = 0;
+function catchUp() {
+  if (!cur || document.hidden || listening || tailing || !['prompter', 'review'].includes(view) || (view === 'review' && editing !== -1) || $('export').open) return;
+  const d = ls.get('s:' + cur.id);
+  if (!d || d.deleted || (d.textAt || 0) > (cur.textAt || 0) || (d.sessAt || 0) <= (cur.sessAt || 0) || (view === 'prompter' && sig() !== opened)) return;
+  merge(cur, undefined, d); ses = null; go(view); toast('這篇在別的分頁有新的紀錄，已經換成最新的');
+}
+addEventListener('pageshow', e => e.persisted && catchUp());
 let col = null, pushing = Promise.resolve();
 const timers = new Map();
 function save(s, kind = 'session') {   // kind：這次改的是 text（標題、內容）、session（念稿紀錄）還是 deleted
-  merge(s, kind); s.updated = Date.now();
+  const d = ls.get('s:' + s.id);
+  // 別的分頁也錄了新的：兩份都留，另一份存成副本
+  if (kind === 'session' && !d?.deleted && (d?.sessAt || 0) > (s.sessAt || 0) && d.session?.runs?.some(r => r.text)) {
+    const c = { id: s.id + '-b', title: (d.title || '未命名') + '（另一個分頁錄的）', text: d.session.src, session: d.session, updated: Date.now(), textAt: Date.now(), sessAt: Date.now() };
+    scripts.set(c.id, c); keep(c); toast(`這篇在別的分頁也錄了，那份另存成「${c.title}」`);
+  }
+  if (kind !== 'deleted') s.deleted = false;      // 別的分頁刪了，但這裡還在寫：留下來
+  merge(s, kind, d); s.updated = Date.now();
   if (kind === 'text') s.textAt = s.updated; else if (kind === 'session') s.sessAt = s.updated;
   scripts.set(s.id, s);
-  if (!keep(s)) toast('這台裝置的儲存空間滿了，最新內容可能沒存到');
-  if (!col) return;
+  const told = unsaved.has(s.id), ok = keep(s);
+  if (ok) for (const id of [...unsaved]) keep(scripts.get(id));      // 空出位置了，把剛剛沒存到的補存
+  else if (!told) toast(FULL);
+  if (!col) return ok;
   clearTimeout(timers.get(s.id));
   timers.set(s.id, setTimeout(() => push(s.id), 1200));
+  return ok;
 }
 function push(id) {
   pushing = pushing.then(async () => {
@@ -98,10 +129,12 @@ async function connect() {
 /* ---------- 畫面切換 ---------- */
 let view = '', cur = null;
 function go(v, s = cur) {
+  document.activeElement?.blur?.();      // 藏起來的輸入框在 Safari 還會收到鍵盤，先放掉
   if (view === 'prompter' && v !== 'prompter') leavePrompter();
   view = v; cur = s;
+  if (s) merge(s);
   if (s?.session) modern(s.session);
-  if (s?.session && s.session.src !== s.text) adapt(s);
+  if (s?.session && !s.deleted && s.session.src !== s.text) adapt(s);
   trail(v);
   for (const id of ['library', 'editor', 'prompter', 'review']) $(id).hidden = id !== v;
   try { sessionStorage.setItem('tp:view', JSON.stringify({ v, id: s?.id, at: Date.now() })); } catch {}   // 每個分頁各記各的
@@ -168,13 +201,20 @@ const words = t => E.tokenize(t).filter((x, i, a) => !/[a-z\u00c0-\u024f]/i.test
 const beatsOf = t => E.beats(E.tokenize(t)).reduce((a, b) => a + b, 0);
 const mins = n => { const s = Math.round(n / 4.2); return s < 60 ? `約 ${Math.max(1, s)} 秒` : `約 ${Math.floor(s / 60)} 分 ${s % 60} 秒`; };
 const progress = s => s.session?.runs?.some(r => r.text) && s.session.src === s.text;
+// 一篇有幾個字、念多久、幾個音。內容沒變就不重算
+const sizes = new Map();
+function measured(s) {
+  let m = sizes.get(s.id);
+  if (m?.text !== s.text) sizes.set(s.id, m = { text: s.text, n: words(s.text), long: beatsOf(s.text), len: E.tokenize(s.text).length });
+  return m;
+}
 function drawLibrary() {
   const q = $('search').value.trim().toLowerCase();
   const all = [...scripts.values()].filter(s => !s.deleted).sort((a, b) => b.updated - a.updated);
   const show = all.filter(s => !q || (s.title + s.text).toLowerCase().includes(q));
   $('list').replaceChildren(...show.map(s => {
-    const n = words(s.text), long = beatsOf(s.text);
-    const pct = progress(s) ? Math.min(100, Math.round(100 * s.session.pos / Math.max(1, n))) : 0, bar = el('i');
+    const { n, long, len } = measured(s);
+    const pct = progress(s) ? Math.min(100, Math.round(100 * s.session.pos / Math.max(1, len))) : 0, bar = el('i');
     bar.style.width = pct + '%';
     return el('article', { className: 'row' },
       el('h2', { textContent: s.title || '未命名' }),
@@ -182,10 +222,13 @@ function drawLibrary() {
       el('p', { className: 'dim', textContent: s.text.replace(/\s+/g, ' ').slice(0, 160) }),
       pct ? el('div', { className: 'meter' }, el('span', {}, bar), `念到 ${pct}%`) : null,
       el('div', { className: 'acts' },
-        el('button', { className: 'go', disabled: !n, onclick: () => go('prompter', s) }, icon('mic'), pct && s.session.pos < n - 2 ? '繼續提詞' : '開始提詞'),
+        el('button', { className: 'go', disabled: !n, onclick: () => go('prompter', s) }, icon('mic'), pct && s.session.pos < len - 2 ? '繼續提詞' : '開始提詞'),
         el('button', { textContent: '編輯', onclick: () => go('editor', s) }),
         s.session?.runs?.some(r => r.text) ? el('button', { textContent: '校對', onclick: () => go('review', s) }) : null));
   }));
+  const lost = [...unsaved].filter(id => !scripts.get(id)?.deleted).length;
+  if (lost && $('toast').textContent === FULL) $('toast').hidden = true;      // 下面已經寫了，不用說兩次
+  if (lost) $('list').prepend(el('p', { className: 'warn', role: 'alert', textContent: `儲存空間滿了，有 ${lost} 篇還沒存到，關掉這一頁就會不見。刪掉幾篇不用的講稿，就會自動補存。` }));
   if (!show.length) $('list').append(el('div', { className: 'empty' }, ...(all.length
     ? [el('p', { textContent: '找不到符合的講稿。' })]
     : [el('p', { textContent: '貼上講稿，或載入 Word、純文字檔。開始念之後，畫面會聽你的聲音自動跟到下一句。' }),
@@ -236,11 +279,12 @@ addEventListener('dragover', e => e.preventDefault());
 addEventListener('drop', e => { e.preventDefault(); if (view === 'library' && e.dataTransfer.files.length) load([...e.dataTransfer.files]); });
 
 /* ---------- 編輯 ---------- */
-function drawEditor() { $('title').value = cur.title; $('body').value = cur.text; $('saved').textContent = ''; tally(); }
+function drawEditor() { $('title').value = cur.title; $('body').value = cur.text; $('saved').textContent = unsaved.has(cur.id) ? '還沒存到：儲存空間滿了' : ''; $('saved').classList.toggle('bad', unsaved.has(cur.id)); tally(); }
 function tally() { const n = words($('body').value); $('count').textContent = `${n} 字，${mins(beatsOf($('body').value))}`; $('read').disabled = !n; }
 $('title').oninput = $('body').oninput = () => {
+  if (view !== 'editor') return;
   cur.title = $('title').value; cur.text = $('body').value; tally();
-  save(cur, 'text'); $('saved').textContent = '已儲存';
+  const ok = save(cur, 'text'); $('saved').textContent = ok ? '已儲存' : '還沒存到：儲存空間滿了'; $('saved').classList.toggle('bad', !ok);
 };
 $('read').onclick = () => {
   if (!cur.title.trim()) { cur.title = cur.text.trim().split('\n')[0].slice(0, 18); save(cur, 'text'); }
@@ -308,6 +352,8 @@ function drawPrompter() {
   }));
   shownPos = -1; shownLine = -1; filling = null; measure();
   resume(tracker.pos); say('');
+  if (ses.t0) stash();
+  stored = JSON.stringify(ses); opened = sig();
   $('heard').textContent = '';
   applyPrefs(); setMic('idle');
   document.fonts?.ready.then(() => view === 'prompter' && paint(true));
@@ -568,7 +614,7 @@ function resume(pos) {
   const r = ses.runs[ses.runs.length - 1], toks = r?.text && pos > 0 && r.to === pos ? E.tokenize(r.text, false) : null;
   if (!toks || toks.length !== r.times.length) return openRun(pos);
   toks.forEach((t, i) => t.t = r.times[i]);
-  runToks = toks; live = []; liveCut = 0; liveTimes = [];
+  runToks = toks; live = []; liveCut = 0; liveTimes = []; tracker.seek(pos, toks.length);
 }
 function stash() {
   const r = ses.runs[ses.runs.length - 1], all = runToks.concat(live.slice(liveCut));
@@ -577,7 +623,18 @@ function stash() {
   r.to = Math.max(r.to, tracker.pos);
   ses.pos = tracker.pos;
 }
-function store() { clearTimeout(storeTimer); storeTimer = 0; if (ses && cur?.session === ses && ses.t0) { stash(); save(cur); } }
+// 只有真的念過、改過才存。停在舊畫面的分頁關掉時，不能把別的分頁剛錄好的蓋掉
+let stored = '', opened = '';
+const sig = () => JSON.stringify([ses.runs.filter(r => r.text).map(r => [r.from, r.text]), ses.edits, ses.picks, ses.extra]);
+function store() {
+  clearTimeout(storeTimer); storeTimer = 0;
+  if (!ses || cur?.session !== ses || !ses.t0) return;
+  stash();
+  const now = JSON.stringify(ses);
+  if (now === stored) return;
+  if ((ls.get('s:' + cur.id)?.sessAt || 0) > (cur.sessAt || 0) && sig() === opened) return;
+  if (save(cur)) { stored = now; opened = sig(); }
+}
 const storeSoon = () => { if (!storeTimer) storeTimer = setTimeout(store, 3000); };
 
 function onText(text) {
@@ -595,7 +652,8 @@ function onText(text) {
   const heard = runToks.concat(live.slice(liveCut));
   $('heard').replaceChildren(el('bdi', { textContent: text.slice(-60) }));
   const hit = tracker.feed(heard);
-  if (hit?.back) {
+  if (hit?.same) ses.runs[ses.runs.length - 1].to = Math.max(ses.runs[ses.runs.length - 1].from, hit.pos);
+  else if (hit?.back) {
     const moved = heard.slice(hit.cut), keepCut = live.length - moved.length;
     const r = ses.runs[ses.runs.length - 1], kept = heard.slice(0, hit.cut);
     r.text = kept.map(t => (t.sp ? ' ' : '') + t.ch).join(''); r.times = kept.map(t => Math.round(t.t));
@@ -609,7 +667,7 @@ function onText(text) {
   if (tailing) return;
   say(tracker.lost ? '還沒對上講稿。照稿念下一句就會接上，或直接點你要念的那句。' : '');
   clearTimeout(endTimer);
-  if (tracker.pos >= endPos()) endTimer = setTimeout(() => { if (listening) pause(); }, 1800);
+  if (tracker.pos >= endPos()) endTimer = setTimeout(() => { if (listening) pause(); }, tracker.leap ? 6000 : 1800);   // 剛從很前面跳過來的，可能只是閒聊提到結尾的詞，多等一下
 }
 function onCommit() {
   if (!ses) return;
@@ -656,6 +714,7 @@ const unheard = () => !ses.t0 || (!ses.live && !ses.runs.some(r => r.text));
 let newRec = false;
 function zero() { ses.t0 = Date.now(); ses.pauses = []; delete ses.recs; }
 function play() {
+  catchUp();
   if (!Listener.ok) return say(WHY.none);
   say(''); $('panel').hidden = true; $('opts').setAttribute('aria-expanded', false); $('toreview').classList.remove('hot');
   tailing && (tailing.ask = false); listener.settle();
@@ -684,6 +743,7 @@ function onTail() {
   const end = tracker.pos >= endPos();
   if (end) ses.done = true;
   store();
+  if (unsaved.has(cur.id)) say('儲存空間滿了，剛剛念的還沒存到。先別關掉這一頁，回講稿庫刪掉不用的講稿，就會自動補存。');
   if (t.then) return t.then();
   if (end && t.ask && view === 'prompter' && !$('export').open) { $('toreview').classList.add('hot'); askExport(); }
 }
@@ -714,7 +774,12 @@ $('opts').onclick = () => { const h = $('panel').hidden = !$('panel').hidden; $(
 $('restart').onclick = () => {
   finishNow(); const old = cur.session, s = cur;
   cur.session = ses = null; $('panel').hidden = true; drawPrompter(); setMic('idle');
-  if (old.t0) { save(s); toast('已清空這篇的紀錄，從頭開始', '復原', () => { s.session = old; ses = null; save(s); if (cur === s) go(view); }); }
+  if (old.t0) { save(s); toast('已清空這篇的紀錄，從頭開始', '復原', () => {
+    if (s.deleted) return;
+    if (cur === s && view === 'prompter') finishNow();
+    s.session = old; if (cur === s) ses = null;      // 已經換到別篇的話，不能動那篇的紀錄
+    save(s); if (cur === s && view !== 'editor') go(view);
+  }); }
 };
 addEventListener('keydown', e => {
   if (view !== 'prompter' || $('export').open || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
@@ -727,7 +792,7 @@ addEventListener('keydown', e => {
   else return;
   e.preventDefault();
 });
-document.addEventListener('visibilitychange', () => { if (document.hidden && view === 'prompter' && listening) { finishNow(); say('畫面離開過，已自動暫停。按「繼續」接著念。'); } });
+document.addEventListener('visibilitychange', () => { if (document.hidden && view === 'prompter' && listening) { finishNow(); say('畫面離開過，已自動暫停。按「繼續」接著念。'); } if (!document.hidden) catchUp(); });
 addEventListener('pagehide', () => view === 'prompter' && store());
 
 /* ---------- 校對 ---------- */
@@ -741,7 +806,7 @@ function compute() {
 /* 念完：問要不要輸出文字講稿 */
 let which = 'said';
 function askExport() {
-  compute(); which = 'said'; $('edone').textContent = '';
+  compute(); which = 'said'; $('edone').textContent = unsaved.has(cur.id) ? '儲存空間滿了，這次念的還沒存到。請先複製或下載，再回講稿庫刪掉不用的講稿。' : '';
   const use = result.map((r, i) => i).filter(i => !result[i].silent), diff = use.filter(i => pickOf(i) && differs(i) && ses.edits[i] == null).length, miss = use.filter(i => !pickOf(i)).length, more = result.extras.filter(kept).length;
   $('esum').textContent = diff || miss || more ? `有 ${[diff && `${diff} 句跟講稿不一樣`, miss && `${miss} 句沒念到`, more && `${more} 段講稿外多說的話`].filter(Boolean).join('、')}。` : '每一句都跟講稿一樣。';
   $('eshare').hidden = !navigator.share || !!self.claude?.use;
